@@ -45,6 +45,36 @@ class EdgeTtsEngine(context: Context, private val fallbackTts: TextToSpeech) {
     // 🌟 航天级加固 1：彻底废弃 boolean 标志位，引入唯一的发音任务身份证！
     private val sessionCounter = AtomicInteger(0)
 
+    // 🌟 新增：追踪本地降级 TTS 真实播报结束 & 正在加载中的临时音频文件
+    @Volatile private var activeFallbackSessionId: Int = -1
+    @Volatile private var activeFallbackOnDone: (() -> Unit)? = null
+    @Volatile private var currentTempFile: File? = null
+
+    init {
+        fallbackTts.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) {}
+            override fun onDone(utteranceId: String?) {
+                val targetId = activeFallbackSessionId
+                if (utteranceId == "fallback_$targetId" && sessionCounter.get() == targetId) {
+                    val doneCb = activeFallbackOnDone
+                    activeFallbackOnDone = null
+                    activeFallbackSessionId = -1
+                    mainHandler.post {
+                        restoreVolumeAndFocus()
+                        if (sessionCounter.get() == targetId) doneCb?.invoke()
+                    }
+                }
+            }
+            @Deprecated("Deprecated in Java")
+            override fun onError(utteranceId: String?) {
+                onDone(utteranceId)
+            }
+            override fun onError(utteranceId: String?, errorCode: Int) {
+                onDone(utteranceId)
+            }
+        })
+    }
+
     private val blacklistedNodes = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private var lastPingTime: Long = 0L
 
@@ -88,6 +118,8 @@ class EdgeTtsEngine(context: Context, private val fallbackTts: TextToSpeech) {
     fun stop() {
         // 🌟 航天级加固 2：只要调用 stop，旧身份证瞬间作废
         sessionCounter.incrementAndGet()
+        activeFallbackSessionId = -1
+        activeFallbackOnDone = null
 
         // 🌟 终极防线：每次播报结束/被掐断时，立刻摘除“隐私锁”，绝不把底层的幽灵状态留给下一个动作！
         isPrivacyModeActive = false
@@ -103,6 +135,13 @@ class EdgeTtsEngine(context: Context, private val fallbackTts: TextToSpeech) {
         finally {
             mediaPlayer = null
         }
+
+        // 若正处于 prepareAsync 阶段被打断，顺手清理残留临时文件
+        currentTempFile?.let {
+            try { if (it.exists()) it.delete() } catch (e: Exception) {}
+            currentTempFile = null
+        }
+
         fallbackTts.stop()
 
         restoreVolumeAndFocus()
@@ -296,6 +335,7 @@ class EdgeTtsEngine(context: Context, private val fallbackTts: TextToSpeech) {
         }
 
         try {
+            currentTempFile = file
             mediaPlayer = MediaPlayer().apply {
                 val actualSpeakerRoute = isSpeakerRoute && !isPrivacyModeActive
 
@@ -340,7 +380,8 @@ class EdgeTtsEngine(context: Context, private val fallbackTts: TextToSpeech) {
                                 .putInt("stream_will", streamType).apply()
 
                             val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
-                            val targetVol = (speakerVolume / 100f * maxVol).toInt()
+                            // 🌟 修复截断误差：四舍五入精准对齐物理档位，避免第 1 档（6%）被 .toInt() 截成 0 静音
+                            val targetVol = Math.round(speakerVolume / 100f * maxVol).coerceIn(0, maxVol)
                             audioManager.setStreamVolume(AudioManager.STREAM_ALARM, targetVol, 0)
                         }
 
@@ -357,6 +398,7 @@ class EdgeTtsEngine(context: Context, private val fallbackTts: TextToSpeech) {
                     it.release()
                     mediaPlayer = null
                     file.delete()
+                    currentTempFile = null
                     restoreVolumeAndFocus()
                     if (sessionCounter.get() == sessionId) onDone()
                 }
@@ -365,6 +407,7 @@ class EdgeTtsEngine(context: Context, private val fallbackTts: TextToSpeech) {
                     mp.release()
                     mediaPlayer = null
                     file.delete()
+                    currentTempFile = null
                     restoreVolumeAndFocus()
                     if (sessionCounter.get() == sessionId) onDone()
                     true
@@ -374,6 +417,7 @@ class EdgeTtsEngine(context: Context, private val fallbackTts: TextToSpeech) {
             }
         } catch (e: Exception) {
             file.delete()
+            currentTempFile = null
             if (sessionCounter.get() == sessionId) onDone()
         }
     }
@@ -387,17 +431,61 @@ class EdgeTtsEngine(context: Context, private val fallbackTts: TextToSpeech) {
             fallbackTts.language = java.util.Locale.forLanguageTag(langTag)
         } catch (e: Exception) {}
 
-        fallbackTts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "fallback_id")
-        onStart("🔊 本地引擎播报中...")
+        // 🌟 与 playAudio 对齐路由判定：外放模式走闹钟流，耳机/私密模式走媒体流
+        val actualSpeakerRoute = isSpeakerRoute && !isPrivacyModeActive
+        val usage = if (actualSpeakerRoute) AudioAttributes.USAGE_ALARM else AudioAttributes.USAGE_MEDIA
+        val streamType = if (actualSpeakerRoute) AudioManager.STREAM_ALARM else AudioManager.STREAM_MUSIC
 
-        mainHandler.postDelayed({
+        // 🌟 同时设置 AudioAttributes 与 KEY_PARAM_STREAM，兼容各品牌系统自带 TTS 引擎
+        fallbackTts.setAudioAttributes(
+            AudioAttributes.Builder()
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .setUsage(usage)
+                .build()
+        )
+        val ttsParams = android.os.Bundle().apply {
+            putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, streamType)
+        }
+
+        // 🌟 申请瞬时音频焦点（播报结束、出错或被 stop() 打断时由 restoreVolumeAndFocus 自动释放）
+        val focusAttr = AudioAttributes.Builder()
+            .setUsage(usage)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        audioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(focusAttr)
+            .setAcceptsDelayedFocusGain(false)
+            .setOnAudioFocusChangeListener { }
+            .build()
+        audioManager.requestAudioFocus(audioFocusRequest!!)
+
+        // 🌟 外放模式下备份原闹钟音量并同步 App 预设音量，确保滑条与物理音量键即时生效
+        if (actualSpeakerRoute) {
+            val currentVol = audioManager.getStreamVolume(streamType)
+            sharedPrefs.edit().putInt("volume_will", currentVol)
+                .putInt("stream_will", streamType).apply()
+
+            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+            val targetVol = Math.round(speakerVolume / 100f * maxVol).coerceIn(0, maxVol)
+            audioManager.setStreamVolume(AudioManager.STREAM_ALARM, targetVol, 0)
+        }
+
+        activeFallbackSessionId = sessionId
+        activeFallbackOnDone = onDone
+
+        val result = fallbackTts.speak(text, TextToSpeech.QUEUE_FLUSH, ttsParams, "fallback_$sessionId")
+        if (result == TextToSpeech.ERROR) {
+            activeFallbackSessionId = -1
+            activeFallbackOnDone = null
+            restoreVolumeAndFocus()
             if (sessionCounter.get() == sessionId) onDone()
-        }, 2000)
+        } else {
+            onStart("🔊 本地引擎播报中...")
+        }
     }
 
     fun switchRouteOnTheFly() {
-        val mp = mediaPlayer ?: return
-        if (!mp.isPlaying) return
+        if (!isSpeaking) return
 
         stop()
         mainHandler.post {

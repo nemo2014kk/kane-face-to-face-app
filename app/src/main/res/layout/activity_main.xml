@@ -207,6 +207,18 @@
                 android:textSize="15sp"
                 android:textStyle="bold" />
         </LinearLayout>
+        <!-- 🌟 新增：快捷笔记本按钮（紧挨在字号控制器上方） -->
+        <TextView
+            android:id="@+id/btn_notebook"
+            android:layout_width="42dp"
+            android:layout_height="42dp"
+            android:layout_marginBottom="12dp"
+            android:gravity="center"
+            android:text="📚"
+            android:textSize="19sp"
+            app:layout_constraintBottom_toTopOf="@id/ll_font_control"
+            app:layout_constraintEnd_toEndOf="@id/ll_font_control"
+            app:layout_constraintStart_toStartOf="@id/ll_font_control" />
         <!-- ======================================================= -->
         <!-- ================= 🌟 视觉翻译：相机展开组 ================= -->
         <!-- 修改了宽度为 160dp，为向左弹出的动画预留足够的“透明跑道”，防止被系统裁剪 -->

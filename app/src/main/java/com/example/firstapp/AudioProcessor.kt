@@ -21,6 +21,9 @@ class AudioProcessor {
     // 🌟 航天级加固 1：幽灵线程隔离器。为每一次录音分发独立的身份证 ID
     private val sessionCounter = java.util.concurrent.atomic.AtomicInteger(0)
 
+    // 🌟 新增：保护 AudioRecord 创建与销毁交接的轻量级同步锁，防止降级切换时产生孤儿录音实例
+    private val recordLock = Any()
+
     // 🌟 航天级加固 2：不再使用全局唯一内存池，改为每次录音动态分配专属容器，彻底断绝交叉污染
     @Volatile
     private var activePcmStream: ByteArrayOutputStream? = null
@@ -32,14 +35,17 @@ class AudioProcessor {
 
     @SuppressLint("MissingPermission")
     fun startRecording() {
-        isRecording = true
-        val currentSessionId = sessionCounter.incrementAndGet()
+        val currentSessionId: Int
         val sessionStream = ByteArrayOutputStream()
-        activePcmStream = sessionStream
-
-        // 🌟 航天级修补：用一个局部变量把安全钟死死攥住，防止被主线程设为 null！
         val myLatch = java.util.concurrent.CountDownLatch(1)
-        readLatch = myLatch
+
+        synchronized(recordLock) {
+            isRecording = true
+            currentSessionId = sessionCounter.incrementAndGet()
+            activePcmStream = sessionStream
+            // 🌟 航天级修补：用一个局部变量把安全钟死死攥住，防止被主线程设为 null！
+            readLatch = myLatch
+        }
 
         try {
             audioManager?.stopBluetoothSco()
@@ -49,12 +55,13 @@ class AudioProcessor {
         kotlin.concurrent.thread {
             try {
                 try {
-                    audioRecord = AudioRecord(
+                    val primaryRecord = AudioRecord(
                         MediaRecorder.AudioSource.VOICE_RECOGNITION,
                         sampleRate, channelConfig, audioFormat, bufferSize
                     )
 
-                    if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
+                    if (primaryRecord.state != AudioRecord.STATE_INITIALIZED) {
+                        primaryRecord.release()
                         throw IllegalStateException("初次初始化失败")
                     }
 
@@ -62,20 +69,24 @@ class AudioProcessor {
                         val devices = audioManager!!.getDevices(android.media.AudioManager.GET_DEVICES_INPUTS)
                         for (device in devices) {
                             if (device.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC) {
-                                audioRecord?.preferredDevice = device
+                                primaryRecord.preferredDevice = device
                                 break
                             }
                         }
                     }
 
-                    if (!isRecording || sessionCounter.get() != currentSessionId) {
-                        throw IllegalStateException("录音任务已被取消或覆盖")
+                    synchronized(recordLock) {
+                        if (!isRecording || sessionCounter.get() != currentSessionId) {
+                            primaryRecord.release()
+                            throw IllegalStateException("录音任务已被取消或覆盖")
+                        }
+                        audioRecord = primaryRecord
                     }
 
-                    audioRecord?.startRecording()
+                    primaryRecord.startRecording()
 
                     val testBuffer = ByteArray(bufferSize)
-                    val testRead = audioRecord?.read(testBuffer, 0, testBuffer.size) ?: 0
+                    val testRead = primaryRecord.read(testBuffer, 0, testBuffer.size)
                     var isDeadStream = true
                     if (testRead > 0) {
                         for (i in 0 until testRead) {
@@ -93,15 +104,31 @@ class AudioProcessor {
                     }
 
                 } catch (e: Exception) {
-                    try { audioRecord?.release() } catch (ex: Exception) {}
+                    synchronized(recordLock) {
+                        try { audioRecord?.release() } catch (ex: Exception) {}
+                        audioRecord = null
+                    }
                     try {
                         if (!isRecording || sessionCounter.get() != currentSessionId) return@thread
 
-                        audioRecord = AudioRecord(
+                        val fallbackRecord = AudioRecord(
                             MediaRecorder.AudioSource.MIC,
                             sampleRate, channelConfig, audioFormat, bufferSize
                         )
-                        audioRecord?.startRecording()
+                        if (fallbackRecord.state != AudioRecord.STATE_INITIALIZED) {
+                            fallbackRecord.release()
+                            isRecording = false
+                            return@thread
+                        }
+
+                        synchronized(recordLock) {
+                            if (!isRecording || sessionCounter.get() != currentSessionId) {
+                                fallbackRecord.release()
+                                return@thread
+                            }
+                            audioRecord = fallbackRecord
+                        }
+                        fallbackRecord.startRecording()
                     } catch (ex: Exception) {
                         isRecording = false
                         return@thread
@@ -134,18 +161,23 @@ class AudioProcessor {
     }
 
     fun stopAndProcess(): ByteArray? {
-        isRecording = false
-        sessionCounter.incrementAndGet() // 🌟 航天级防线 4：强制吊销所有旧线程的身份证，让它们瞬间自杀！
+        // 🌟 航天级防线 4 & 5：在锁内吊销身份证并抓取对象快照，防止与降级 MIC 创建撞车
+        val latchToWait: java.util.concurrent.CountDownLatch?
+        val recordToRelease: AudioRecord?
+        val streamToRead: ByteArrayOutputStream?
 
-        // 🌟 航天级防线 5：抓取对象快照（Snapshot Pattern），防止交接时的空指针或死锁
-        val latchToWait = readLatch
-        val recordToRelease = audioRecord
-        val streamToRead = activePcmStream
+        synchronized(recordLock) {
+            isRecording = false
+            sessionCounter.incrementAndGet()
 
-        // 断开全局引用，让新一轮的录音可以畅通无阻地使用新变量
-        readLatch = null
-        audioRecord = null
-        activePcmStream = null
+            latchToWait = readLatch
+            recordToRelease = audioRecord
+            streamToRead = activePcmStream
+
+            readLatch = null
+            audioRecord = null
+            activePcmStream = null
+        }
 
         try {
             latchToWait?.await(200, java.util.concurrent.TimeUnit.MILLISECONDS)
@@ -180,7 +212,20 @@ class AudioProcessor {
             val y = x - lastX + 0.995f * lastY
             lastX = x
             lastY = y
-            pcmShorts[i] = y.toInt().toShort()
+            pcmShorts[i] = y.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+        }
+
+        // 🌟 极低死寂门限（仅在 AGC 放大前拦截无声波的空按/断麦，完整保留极轻悄悄话灵敏度）
+        var rawSumSquare = 0.0
+        var rawPeak = 0
+        for (sample in pcmShorts) {
+            val absVal = abs(sample.toInt())
+            rawSumSquare += (sample.toDouble() * sample.toDouble())
+            if (absVal > rawPeak) rawPeak = absVal
+        }
+        val rawRms = sqrt(rawSumSquare / pcmShorts.size)
+        if (rawRms < 12.0 && rawPeak < 80) {
+            return null
         }
 
         val noiseThreshold = 150
@@ -252,6 +297,39 @@ class AudioProcessor {
         ByteBuffer.wrap(processedBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(trimmedShorts)
 
         return addWavHeader(processedBytes)
+    }
+    // 🌟 新增：切后台/来电时使用的轻量级中止录音方法（不做 DSP 运算，异步释放硬件绝不卡顿主线程）
+    fun cancelRecording() {
+        val latchToWait: java.util.concurrent.CountDownLatch?
+        val recordToRelease: AudioRecord?
+
+        synchronized(recordLock) {
+            isRecording = false
+            sessionCounter.incrementAndGet()
+
+            latchToWait = readLatch
+            recordToRelease = audioRecord
+
+            readLatch = null
+            audioRecord = null
+            activePcmStream = null
+        }
+
+        if (recordToRelease != null || latchToWait != null) {
+            kotlin.concurrent.thread {
+                try {
+                    latchToWait?.await(200, java.util.concurrent.TimeUnit.MILLISECONDS)
+                } catch (e: Exception) {}
+                try {
+                    if (recordToRelease?.state == AudioRecord.STATE_INITIALIZED) {
+                        recordToRelease.stop()
+                    }
+                } catch (e: Exception) {
+                } finally {
+                    try { recordToRelease?.release() } catch (e: Exception) {}
+                }
+            }
+        }
     }
 
     private fun addWavHeader(pcmData: ByteArray): ByteArray {

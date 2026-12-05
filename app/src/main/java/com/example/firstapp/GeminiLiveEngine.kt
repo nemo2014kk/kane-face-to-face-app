@@ -98,12 +98,18 @@ class GeminiLiveEngine(
                     AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
                     AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                         suspendHardwareMic() // 🌟 核心修复 4：系统打断时，彻底释放硬件资源
-                        postState("⏸️ 被系统中断，同传暂停")
+                        if (!isMuted) {
+                            postState("⏸️ 被系统中断，同传暂停")
+                        }
                     }
                     // 🌟 电话挂断，焦点归还，我们自动恢复同传
                     AudioManager.AUDIOFOCUS_GAIN -> {
-                        restoreHardwareMic() // 🌟 核心修复 5：系统归还焦点时，重新启动麦克风硬件
-                        postState("▶️ 音频恢复，同传继续")
+                        if (!isMutedBySystem) {
+                            restoreHardwareMic() // 🌟 核心修复 5：系统归还焦点时，重新启动麦克风硬件
+                            if (!isMutedByButton) {
+                                postState("▶️ 音频恢复，同传继续")
+                            }
+                        }
                     }
                 }
             }

@@ -39,6 +39,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnSettings: TextView
     private lateinit var btnSwap: TextView
     private lateinit var btnClear: TextView
+    private lateinit var btnNotebook: TextView
     private lateinit var btnKeyboard: TextView
     private lateinit var btnTtsRoute: TextView
     private lateinit var seekbarTtsVolume: SeekBar
@@ -76,13 +77,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
     // 👇 新增 5. 笔记本回调记忆与 JSON 文件导入启动器
-    private var activeNotebookCallback: ((String) -> Unit)? = null
+    private var activeNotebookCallback: ((String, String) -> Unit)? = null
     private val importNotebookLauncher = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) processImportedFile(uri)
     }
 
     private lateinit var layoutFullscreenOverlay: FrameLayout
     private lateinit var tvFullscreenText: TextView
+    private var fullscreenBackCallback: androidx.activity.OnBackPressedCallback? = null
 
     private lateinit var rvTopChat: RecyclerView
     private lateinit var rvBottomChat: RecyclerView
@@ -99,6 +101,10 @@ class MainActivity : AppCompatActivity() {
     private var killerSet = mutableSetOf<String>()
 
     private var isProcessingAudio = false
+    @Volatile private var isClassicPressActive = false // 🌟 新增：防极速点按（<200ms）导致异步回调启动幽灵录音
+    private var audioDeviceCallback: android.media.AudioDeviceCallback? = null // 🌟 新增：用于 onDestroy 注销防泄漏
+    private val notebookLock = Any() // 🌟 新增：保护笔记本读写串行与原子落盘
+    @Volatile private var cachedNotebookJson: String? = null // 🌟 新增：笔记本内存缓存，消灭主/子线程读写撞车
     // 🌟 新增：单线程任务队列，专门处理吃内存的脏活累活，防止并发把内存撑爆
     private val heavyTaskExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
 
@@ -165,8 +171,8 @@ class MainActivity : AppCompatActivity() {
         // 🌟 新增：App开机时，兵分两路：一路去拉取更新缓存列表，另一路直接Ping上次存好的列表
         fetchTtsNodesSilently()
 
-        // 🌟 新增：App冷启动时，立刻在后台静默唤醒HuggingFace容器
-        edgeTts.pingServer()
+        // 🌟 开机后台静默预热笔记本缓存，避免老机型首次打开笔记本时主线程读盘卡顿
+        heavyTaskExecutor.execute { getNotebookData() }
 
         // 🌟 新增：App冷启动时，立刻在后台静默唤醒HuggingFace容器
         edgeTts.pingServer()
@@ -180,7 +186,7 @@ class MainActivity : AppCompatActivity() {
 
         // 🌟 2. 注册系统级硬件监听器 (耳机/蓝牙插拔时，瞬间自动变色！)
         val audioManager = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
-        audioManager.registerAudioDeviceCallback(object : android.media.AudioDeviceCallback() {
+        val amCallback = object : android.media.AudioDeviceCallback() {
             override fun onAudioDevicesAdded(addedDevices: Array<out android.media.AudioDeviceInfo>?) {
                 runOnUiThread { updateLiveTranslateButtonUI() }
             }
@@ -196,7 +202,9 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
-        }, null)
+        }
+        audioDeviceCallback = amCallback
+        audioManager.registerAudioDeviceCallback(amCallback, null)
 
         // 🌟 3. 新增一个幽灵事件拦截器变量
         var isValidLivePress = false
@@ -222,7 +230,13 @@ class MainActivity : AppCompatActivity() {
 
             triggerVibration(30)
             edgeTts.isSpeakerRoute = !edgeTts.isSpeakerRoute // 状态反转
+            val wasSpeaking = edgeTts.isSpeaking
             edgeTts.switchRouteOnTheFly() // 瞬间干预底层
+            if (wasSpeaking) {
+                resetIsland()
+                updateLiveTranslateMuteState()
+            }
+
 
             val am = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
             val maxVol = am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC)
@@ -237,7 +251,6 @@ class MainActivity : AppCompatActivity() {
                 seekbarTtsVolume.isEnabled = true
 
                 // 🌟 动态重构这台手机专属的磁吸点
-                val am = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
                 val maxAlarmVol = am.getStreamMaxVolume(android.media.AudioManager.STREAM_ALARM)
                 val stepSize = 100f / maxAlarmVol
                 val hardwareGear = Math.round(edgeTts.speakerVolume / stepSize)
@@ -280,8 +293,9 @@ class MainActivity : AppCompatActivity() {
                 if (fromUser && seekBar != null) {
                     val am = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
 
-                    // 🌟 核心修复 1：闲置拖拽必须严格跟随 UI 的物理拨动开关，绝不理会底层的隐私覆写状态！
-                    if (edgeTts.isSpeakerRoute) {
+                    // 🌟 核心修复 1：闲置拖拽严格跟随 UI 物理拨动开关；若正在播报则精准对齐当前实际发声通道 (actualSpeakerRoute)
+                    val useSpeakerControl = if (edgeTts.isSpeaking) edgeTts.actualSpeakerRoute else edgeTts.isSpeakerRoute
+                    if (useSpeakerControl) {
                         // 【🔈 外放模式】根据这台手机真实的闹钟档位，切分 100%
                         val maxAlarmVol = am.getStreamMaxVolume(android.media.AudioManager.STREAM_ALARM)
                         val stepSize = 100f / maxAlarmVol
@@ -300,7 +314,7 @@ class MainActivity : AppCompatActivity() {
                             setIslandState("🔈 TTS外放音量：$snappedProgress%", "#00BCFF", animatePop = false, isTop = false)
                         }
                     } else {
-                        // 【🎧 耳机模式】映射真实的媒体档位
+                        // 【🎧 耳机/私密模式】映射真实的媒体档位
                         val maxMusicVol = am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC)
                         val stepSize = 100f / maxMusicVol
                         val hardwareGear = Math.round(progress / stepSize)
@@ -310,7 +324,8 @@ class MainActivity : AppCompatActivity() {
 
                         // 强行改变系统媒体音量
                         am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, hardwareGear, 0)
-                        setIslandState("🎧 TTS耳机音量：$snappedProgress%", "#00E676", animatePop = false, isTop = false)
+                        val islandText = if (edgeTts.isSpeaking) "🎧 TTS音量: $snappedProgress%   ⏹️ " else "🎧 TTS耳机音量：$snappedProgress%"
+                        setIslandState(islandText, "#00E676", animatePop = false, isTop = false)
                     }
                 }
             }
@@ -322,8 +337,9 @@ class MainActivity : AppCompatActivity() {
             override fun onStopTrackingTouch(seekBar: SeekBar?) {
                 if (seekBar != null) {
                     triggerVibration(30)
-                    // 🌟 核心修复 2：这里同样必须严格跟随 UI 物理开关
-                    if (edgeTts.isSpeakerRoute) {
+                    // 🌟 核心修复 2：同步对齐真实控制通道，播报中保持停止按钮不被刷掉
+                    val useSpeakerControl = if (edgeTts.isSpeaking) edgeTts.actualSpeakerRoute else edgeTts.isSpeakerRoute
+                    if (useSpeakerControl) {
                         // 外放模式：松手时才将安全预设值写进硬盘，杜绝卡顿！
                         sharedPrefs.edit().putInt("tts_speaker_volume", seekBar.progress).apply()
                         if (edgeTts.isSpeaking) {
@@ -332,8 +348,20 @@ class MainActivity : AppCompatActivity() {
                             resetIslandDelayed(1500L)
                         }
                     } else {
-                        // 耳机模式无需存盘，安卓系统自带蓝牙记忆
-                        resetIslandDelayed(1500L)
+                        // 耳机/私密模式无需存盘，安卓系统自带蓝牙记忆
+                        if (edgeTts.isSpeaking) {
+                            setIslandState("🔊   正在播报   ⏹️ ", "#00FF00", animatePop = false, isTop = false)
+                            if (edgeTts.isSpeakerRoute) {
+                                // 若 UI 处于外放但临时调节了私密耳机流，播完恢复外放指示
+                                seekBar.postDelayed({
+                                    if (!isDestroyed && !isFinishing && edgeTts.isSpeakerRoute && !edgeTts.isSpeaking) {
+                                        seekBar.progress = edgeTts.speakerVolume
+                                    }
+                                }, 1500L)
+                            }
+                        } else {
+                            resetIslandDelayed(1500L)
+                        }
                     }
                 }
             }
@@ -346,6 +374,7 @@ class MainActivity : AppCompatActivity() {
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     if (!checkAudioPermission()) {
+                        isValidLivePress = false
                         requestAudioPermission()
                         return@setOnTouchListener true
                     }
@@ -353,6 +382,28 @@ class MainActivity : AppCompatActivity() {
                         triggerVibration(20) // 🌟 新增：拔掉耳机时按它，给个清脆的短震动提示
                         Toast.makeText(this@MainActivity, "⚠️ 请佩戴耳机", Toast.LENGTH_SHORT).show()
                         isValidLivePress = false // 🚫 标记为无效按压！
+                        return@setOnTouchListener true
+                    }
+                    if (isCurrentlyRecordingClassic || isProcessingAudio || isDialogRecording) {
+                        isValidLivePress = false
+                        triggerVibration(20)
+                        Toast.makeText(this@MainActivity, "⏳ 正在录音或处理中，请稍候", Toast.LENGTH_SHORT).show()
+                        return@setOnTouchListener true
+                    }
+
+                    // 🌟 终极防线：双重校验，如果 UI 引用还在但底层网络已死，强行超度，准备冷启动！
+                    if (geminiLiveEngine != null && !geminiLiveEngine!!.isActive) {
+                        geminiLiveEngine?.stop()
+                        geminiLiveEngine = null
+                    }
+
+                    // 🌟 前置校验 Gemini Key：未填写时直接拦截，避免按钮爆闪以及松手误触“暂停同传”
+                    val geminiKey = sharedPrefs.getString("gemini_key", "") ?: ""
+                    val geminiLiveModel = sharedPrefs.getString("gemini_live_model", "gemini-3.5-live-translate-preview") ?: "gemini-3.5-live-translate-preview"
+                    if (geminiLiveEngine == null && geminiKey.isBlank()) {
+                        isValidLivePress = false
+                        triggerVibration(20)
+                        Toast.makeText(this@MainActivity, "⛔ 请先在设置里填写 Gemini API Key", Toast.LENGTH_SHORT).show()
                         return@setOnTouchListener true
                     }
 
@@ -369,21 +420,8 @@ class MainActivity : AppCompatActivity() {
                     // 取消休眠倒计时
                     liveEngineIdleRunnable?.let { tvDynamicIsland.removeCallbacks(it) }
 
-                    // 🌟 终极防线：双重校验，如果 UI 引用还在但底层网络已死，强行超度，准备冷启动！
-                    if (geminiLiveEngine != null && !geminiLiveEngine!!.isActive) {
-                        geminiLiveEngine?.stop()
-                        geminiLiveEngine = null
-                    }
-
                     // 如果引擎是空的，冷启动连网
                     if (geminiLiveEngine == null) {
-                        val geminiKey = sharedPrefs.getString("gemini_key", "") ?: ""
-                        val geminiLiveModel = sharedPrefs.getString("gemini_live_model", "gemini-3.5-live-translate-preview") ?: "gemini-3.5-live-translate-preview"
-                        if (geminiKey.isBlank()) {
-                            Toast.makeText(this@MainActivity, "⛔ 请先在设置里填写 Gemini API Key", Toast.LENGTH_SHORT).show()
-                            return@setOnTouchListener true
-                        }
-
                         setIslandState("⏳ 正在接通同传通道...", "#00BCFF", isTop = false)
 
                         geminiLiveEngine = GeminiLiveEngine(
@@ -391,8 +429,13 @@ class MainActivity : AppCompatActivity() {
                             sourceLang = ptLangName, targetLang = myLangName,
                             onStateChange = { stateText ->
                                 setIslandState(stateText, "#00BCFF", isTop = false)
-                                // 🌟 修复点：吸收那个 AI 的思路，补齐 "休眠", "关闭" 拦截！只要断线，必定设为 null
-                                if (stateText.contains("异常") || stateText.contains("断开") || stateText.contains("休眠") || stateText.contains("关闭")) {
+                                // 🌟 核心修复：不再仅靠猜中文关键字，结合底层引擎真实存活状态 isActive 精准复位
+                                val isDead = geminiLiveEngine?.isActive != true ||
+                                        stateText.contains("异常") || stateText.contains("断开") ||
+                                        stateText.contains("休眠") || stateText.contains("关闭") ||
+                                        stateText.contains("失效") || stateText.contains("失败")
+                                if (isDead) {
+                                    isLiveTranslateEnabled = false
                                     geminiLiveEngine?.stop()
                                     geminiLiveEngine = null
                                 } else {
@@ -419,8 +462,15 @@ class MainActivity : AppCompatActivity() {
                                 topAdapter.updateMessageById(currentLiveMsgId, displayText, origText)
                                 bottomAdapter.updateMessageById(currentLiveMsgId, displayText, origText)
 
-                                // 🌟 核心物理修复：使用带偏移量的吸附滚动，绝对保证上半屏气泡牢牢咬住灵动岛边缘，绝不被推出版图！
-                                (rvTopChat.layoutManager as LinearLayoutManager).scrollToPositionWithOffset(topAdapter.itemCount - 1, 0)
+                                // 🌟 核心物理修复：正常气泡咬住灵动岛边缘；若单次气泡超长超过半屏，自动让最新译文留在可视区内
+                                val topLm = rvTopChat.layoutManager as LinearLayoutManager
+                                val lastPos = topAdapter.itemCount - 1
+                                val lastView = topLm.findViewByPosition(lastPos)
+                                val visibleHeight = rvTopChat.height - rvTopChat.paddingTop
+                                val offset = if (lastView != null && visibleHeight > 0 && lastView.height > visibleHeight) {
+                                    visibleHeight - lastView.height
+                                } else 0
+                                topLm.scrollToPositionWithOffset(lastPos, offset)
                                 rvBottomChat.scrollToPosition(bottomAdapter.itemCount - 1)
                             },
                             onTurnComplete = {
@@ -499,6 +549,24 @@ class MainActivity : AppCompatActivity() {
         btnSettings = findViewById(R.id.btn_settings)
         btnSwap = findViewById(R.id.btn_swap)
         btnClear = findViewById(R.id.btn_clear)
+        btnNotebook = findViewById(R.id.btn_notebook)
+        btnNotebook.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.parseColor("#121212"))
+            setStroke(2, Color.parseColor("#00E676"))
+        }
+        btnNotebook.setOnClickListener {
+            triggerVibration(40)
+            if (edgeTts.isSpeaking) {
+                edgeTts.stop()
+                updateLiveTranslateMuteState()
+                resetIsland()
+            }
+            lastActiveInputIsTop = false
+            showNotebookSubDialog { _, content ->
+                processTextPipeline(content, isTop = false)
+            }
+        }
         btnKeyboard = findViewById(R.id.btn_keyboard)
         // 1. 保留原本的单击事件（弹出输入面板）
         btnKeyboard.setOnClickListener { showTextInputDialog() }
@@ -510,6 +578,7 @@ class MainActivity : AppCompatActivity() {
             // 🛡️ 防御 Bug 1：强制打断当前可能正在播放的系统 TTS，防止音频抢占
             if (edgeTts.isSpeaking) {
                 edgeTts.stop()
+                updateLiveTranslateMuteState()
                 resetIsland()
             }
 
@@ -517,7 +586,7 @@ class MainActivity : AppCompatActivity() {
             lastActiveInputIsTop = false
 
             // 呼出改造后的笔记本模块
-            showNotebookSubDialog { content ->
+            showNotebookSubDialog { _, content ->
                 // 🛡️ 核心管道调用：isTop = false 代表强制作为“我方”的母语发送
                 processTextPipeline(content, isTop = false)
             }
@@ -547,8 +616,10 @@ class MainActivity : AppCompatActivity() {
         val closeFullscreenAction = View.OnClickListener {
             if (isScaling) return@OnClickListener
 
+            fullscreenBackCallback?.isEnabled = false
             if (edgeTts.isSpeaking) {
                 edgeTts.stop()
+                updateLiveTranslateMuteState()
                 resetIsland()
             }
             layoutFullscreenOverlay.animate().alpha(0f).setDuration(150).withEndAction {
@@ -563,6 +634,20 @@ class MainActivity : AppCompatActivity() {
                 }
             }.start()
         }
+
+        // 🌟 新增：全屏大字报显示时拦截系统返回键/侧滑手势，避免直接退出整个 App
+        fullscreenBackCallback = object : androidx.activity.OnBackPressedCallback(false) {
+            override fun handleOnBackPressed() {
+                if (layoutFullscreenOverlay.visibility == View.VISIBLE) {
+                    isScaling = false
+                    closeFullscreenAction.onClick(layoutFullscreenOverlay)
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        }
+        onBackPressedDispatcher.addCallback(this, fullscreenBackCallback!!)
 
         val scaleGestureDetector = android.view.ScaleGestureDetector(this, object : android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: android.view.ScaleGestureDetector): Boolean {
@@ -581,8 +666,20 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
+        var lastScaleEventTime = -1L
+        var lastScaleEventAction = -1
+        var lastScalePointerCount = -1
+
         val fullscreenTouchListener = View.OnTouchListener { v, event ->
-            scaleGestureDetector.onTouchEvent(event)
+            val isDuplicateFrame = (event.eventTime == lastScaleEventTime &&
+                    event.action == lastScaleEventAction &&
+                    event.pointerCount == lastScalePointerCount)
+            if (!isDuplicateFrame) {
+                lastScaleEventTime = event.eventTime
+                lastScaleEventAction = event.action
+                lastScalePointerCount = event.pointerCount
+                scaleGestureDetector.onTouchEvent(event)
+            }
             if (event.pointerCount > 1) {
                 isScaling = true
                 scrollFullscreen.requestDisallowInterceptTouchEvent(true)
@@ -618,14 +715,19 @@ class MainActivity : AppCompatActivity() {
                     },
                     onStart = {
                         setIslandState("🔊   正在播报   ⏹️ ", "#00BCFF")
+                        updateLiveTranslateMuteState()
                         tvDynamicIsland.isClickable = true
                         tvDynamicIsland.setOnClickListener {
                             triggerVibration(50)
                             edgeTts.stop()
+                            updateLiveTranslateMuteState()
                             resetIsland()
                         }
                     },
-                    onDone = { resetIsland() }
+                    onDone = {
+                        updateLiveTranslateMuteState()
+                        resetIsland()
+                    }
                 )
             }
         }
@@ -661,6 +763,7 @@ class MainActivity : AppCompatActivity() {
 
             layoutFullscreenOverlay.rotation = 0f
             layoutFullscreenOverlay.alpha = 0f
+            fullscreenBackCallback?.isEnabled = true
             layoutFullscreenOverlay.visibility = View.VISIBLE
             layoutFullscreenOverlay.animate().alpha(1f).setDuration(150).start()
 
@@ -691,6 +794,7 @@ class MainActivity : AppCompatActivity() {
                     triggerVibration(50)
                     if (edgeTts.isSpeaking) {
                         edgeTts.stop()
+                        updateLiveTranslateMuteState()
                         btnFullscreenPlay.text = strPlay
                         btnFullscreenPlay.setTextColor(android.graphics.Color.WHITE)
                         (btnFullscreenPlay.background as android.graphics.drawable.GradientDrawable).setStroke(4, android.graphics.Color.parseColor("#00BCFF"))
@@ -933,7 +1037,9 @@ class MainActivity : AppCompatActivity() {
             triggerVibration(50)
             showTransientIslandMessage("🔄 双方语种已互换", "#00BCFF")
 
-            // 🌟 核心修复 3：语种变了，必须杀掉旧引擎！迫使下次按键时拉取新的语种配置
+            // 🌟 核心修复 3：语种变了，必须杀掉旧引擎并复位状态！迫使下次按键时拉取新的语种配置
+            isLiveTranslateEnabled = false
+            liveEngineIdleRunnable?.let { tvDynamicIsland.removeCallbacks(it) }
             geminiLiveEngine?.stop()
             geminiLiveEngine = null
         }
@@ -944,6 +1050,11 @@ class MainActivity : AppCompatActivity() {
                     .setCustomTitle(createCyberTitle("🧹 一键清屏"))
                     .setMessage("确定清空屏幕上的所有气泡吗？")
                     .setPositiveButton("清空") { _, _ ->
+                        if (edgeTts.isSpeaking) {
+                            edgeTts.stop()
+                            updateLiveTranslateMuteState()
+                            resetIsland()
+                        }
                         topAdapter.clearMessages()
                         bottomAdapter.clearMessages()
 
@@ -1105,11 +1216,75 @@ class MainActivity : AppCompatActivity() {
             container.addView(et); return et
         }
 
+        // 🌟 智能粘贴自动保存：仅在检测到粘贴（或剪贴板一次性填入）且格式合规时，自动去空格并安全落盘
+        fun bindSmartPasteAutoSave(
+            et: EditText,
+            prefKey: String,
+            label: String,
+            validator: (String) -> Boolean,
+            onSavedMemory: ((String) -> Unit)? = null
+        ) {
+            var isInternalTextUpdate = false
+            var pendingInsertedCount = 0
+
+            et.addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    if (!isInternalTextUpdate && count >= 4) {
+                        pendingInsertedCount = count
+                    }
+                }
+                override fun afterTextChanged(s: android.text.Editable?) {
+                    if (isInternalTextUpdate || pendingInsertedCount == 0) return
+                    val insertedCount = pendingInsertedCount
+                    pendingInsertedCount = 0
+
+                    val rawText = s?.toString() ?: return
+                    val cleanText = rawText.trim()
+                    if (cleanText.isEmpty()) return
+
+                    if (validator(cleanText)) {
+                        if (cleanText != rawText && s != null) {
+                            isInternalTextUpdate = true
+                            s.replace(0, s.length, cleanText)
+                            isInternalTextUpdate = false
+                        }
+                        sharedPrefs.edit().putString(prefKey, cleanText).apply()
+                        onSavedMemory?.invoke(cleanText)
+
+                        triggerVibration(35)
+                        et.background = GradientDrawable().apply {
+                            setColor(Color.parseColor("#0F0F0F"))
+                            setStroke(4, Color.parseColor("#00E676"))
+                            cornerRadius = 15f
+                        }
+                        et.postDelayed({
+                            if (!isDestroyed && !isFinishing) {
+                                et.background = GradientDrawable().apply {
+                                    setColor(Color.parseColor("#0F0F0F"))
+                                    setStroke(2, Color.DKGRAY)
+                                    cornerRadius = 15f
+                                }
+                            }
+                        }, 1200L)
+                        Toast.makeText(context, "✅ $label 已自动保存", Toast.LENGTH_SHORT).show()
+                    } else if (insertedCount >= 10) {
+                        Toast.makeText(context, "⚠️ $label 格式异常，未自动保存（如需强制使用请点底部保存）", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            })
+        }
+
         fun addSpinner(items: List<String>, defaultName: String, container: LinearLayout = layout): Spinner {
             val spinner = Spinner(context).apply {
                 adapter = CategorizedAdapter(context, items)
                 val idx = items.indexOf(defaultName)
-                if (idx >= 0) setSelection(idx)
+                if (idx >= 0) {
+                    setSelection(idx)
+                } else {
+                    val fallbackIdx = items.indexOfFirst { !it.startsWith("━━") }.coerceAtLeast(0)
+                    setSelection(fallbackIdx)
+                }
                 background = GradientDrawable().apply { setColor(Color.parseColor("#0F0F0F")); setStroke(2, Color.DKGRAY); cornerRadius = 15f }
             }
             container.addView(spinner); return spinner
@@ -1249,6 +1424,11 @@ class MainActivity : AppCompatActivity() {
 
         addTitle("🔑 Groq API Key【🌐 前往官网获取】", "https://console.groq.com/keys", engineCard)
         val etGroq = addInput("gsk_...", aiEngine.groqApiKey, engineCard)
+        bindSmartPasteAutoSave(
+            etGroq, "groq_key", "Groq API Key",
+            validator = { !it.contains(Regex("\\s")) && it.startsWith("gsk_") && it.length >= 20 },
+            onSavedMemory = { aiEngine.groqApiKey = it }
+        )
 
         // --- 开始：增强版 Groq 引擎面板 ---
         addTitle("🧠 Groq 主力翻译模型", null, engineCard)
@@ -1279,7 +1459,7 @@ class MainActivity : AppCompatActivity() {
                 aiEngine.groqApiKey = etGroq.text.toString().trim()
 
                 // 🌟 核心：一键拉取，双向分发！
-                aiEngine.fetchGroqModels { success, textModels, asrModels ->
+                aiEngine.fetchGroqModels { success, textModels, asrModels, errMsg ->
                     if (isDestroyed || isFinishing) return@fetchGroqModels
                     this.text = "🔄 联网拉取Groq最新模型"
                     this.isEnabled = true
@@ -1307,7 +1487,7 @@ class MainActivity : AppCompatActivity() {
 
                         Toast.makeText(context, "Groq 模型库与语音库已更新！", Toast.LENGTH_SHORT).show()
                     } else {
-                        Toast.makeText(context, "拉取失败，请检查 Key 或网络", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "拉取失败: $errMsg", Toast.LENGTH_LONG).show()
                     }
                 }
             }
@@ -1316,7 +1496,12 @@ class MainActivity : AppCompatActivity() {
         // --- 结束：增强版 Groq 引擎面板 ---
 
         addTitle("🔑 Gemini API Key【🌐 前往官网获取】", "https://aistudio.google.com/app/apikey", engineCard)
-        val etGemini = addInput("AIzaSy...", aiEngine.geminiApiKey, engineCard)
+        val etGemini = addInput("AQ. ... (或 AIza...)", aiEngine.geminiApiKey, engineCard)
+        bindSmartPasteAutoSave(
+            etGemini, "gemini_key", "Gemini API Key",
+            validator = { !it.contains(Regex("\\s")) && (it.startsWith("AQ.") || it.startsWith("AIza")) && it.length >= 20 },
+            onSavedMemory = { aiEngine.geminiApiKey = it }
+        )
 
         addTitle("👁️ Gemini 视觉翻译模型", null, engineCard)
         val spGeminiModel = Spinner(context).apply {
@@ -1438,6 +1623,10 @@ class MainActivity : AppCompatActivity() {
         addTitle("🔗 私有节点 URL (仅自定义模式有效)", null, customContainer, "#BBBBBB")
         val currentTtsUrl = sharedPrefs.getString("tts_server_url", "") ?: ""
         val etTtsUrl = addInput("https://...", currentTtsUrl, customContainer)
+        bindSmartPasteAutoSave(
+            etTtsUrl, "tts_server_url", "私有节点 URL",
+            validator = { !it.contains(Regex("\\s")) && (it.startsWith("http://") || it.startsWith("https://")) && it.length >= 10 }
+        )
 
         addTitle(
             "🔑 暗号 (Hugging Face 密钥，点我发邮件联系 KANE 获取)",
@@ -1447,6 +1636,10 @@ class MainActivity : AppCompatActivity() {
         )
         val currentTtsToken = sharedPrefs.getString("tts_token", "") ?: ""
         val etTtsToken = addInput("输入暗号...", currentTtsToken, ttsNodeCard)
+        bindSmartPasteAutoSave(
+            etTtsToken, "tts_token", "授权暗号",
+            validator = { !it.contains(Regex("\\s")) && it.length >= 4 }
+        )
 
         // 🌟 动态双轨联动逻辑
         spTtsMode.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
@@ -1530,13 +1723,16 @@ class MainActivity : AppCompatActivity() {
 
                 loadSettings()
 
-                // 🌟 核心修复 4：设置保存了，必须杀掉旧引擎重置记忆体！
+                // 🌟 核心修复 4：设置保存了，必须杀掉旧引擎并复位状态！
+                isLiveTranslateEnabled = false
+                liveEngineIdleRunnable?.let { tvDynamicIsland.removeCallbacks(it) }
                 geminiLiveEngine?.stop()
                 geminiLiveEngine = null
 
                 showTransientIslandMessage("✅ 设置已保存", "#00FF00")
             }
-            .setNegativeButton("取消", null)
+            .setNegativeButton("取消") { _, _ -> loadSettings() }
+            .setOnCancelListener { loadSettings() }
             .create()
 
         if (!isFinishing && !isDestroyed) settingsDialog.show()
@@ -1638,7 +1834,7 @@ class MainActivity : AppCompatActivity() {
             <b>• 联网拉取 Groq 模型按钮：</b>输入 Key 后点击此键，系统会连接服务器，自动刷新并列出当前云端最新可用的翻译和听写模型。<br><br>
             
             <b>【Gemini 视觉与同传配置】</b><br>
-            <b>• Gemini API Key：</b>点击"前往官网获取"，填入你在谷歌 AI Studio 申请的密钥（AIzaSy开头）。<br>
+            <b>• Gemini API Key：</b>点击"前往官网获取"，填入你在谷歌 AI Studio 申请的密钥（AQ.或AIza开头）。<br>
             <b>• Gemini 视觉翻译模型：</b>备用翻译、拍照翻译、提取文字并智能对齐位置呈现（默认推荐 gemini-3.1-flash-lite）。<br>
             <b>• Gemini 实时同传模型：</b>专用于流式同传的专属大模型（默认推荐 gemini-3.5-live-translate-preview）。<br>
             <b>• 联网拉取 Gemini 模型按钮：</b>输入 Key 后点击，自动连网更新并列出谷歌官方最新发布的视觉与实时同传大模型列表。<br><br>
@@ -1670,7 +1866,7 @@ class MainActivity : AppCompatActivity() {
 
         // 署名留白区
         val tvFooter = TextView(context).apply {
-            text = "Designed & Developed by KANE\nVer 5.4.1 Pro"
+            text = "Designed & Developed by KANE\nVer 5.5.1 Pro"
             setTextColor(Color.parseColor("#666666"))
             textSize = 12f
             gravity = android.view.Gravity.CENTER
@@ -1737,6 +1933,7 @@ class MainActivity : AppCompatActivity() {
 
         layoutFullscreenOverlay.rotation = 0f
         layoutFullscreenOverlay.alpha = 0f
+        fullscreenBackCallback?.isEnabled = true
         layoutFullscreenOverlay.visibility = View.VISIBLE
         layoutFullscreenOverlay.animate().alpha(1f).setDuration(150).start()
 
@@ -1767,6 +1964,7 @@ class MainActivity : AppCompatActivity() {
                 triggerVibration(50)
                 if (edgeTts.isSpeaking) {
                     edgeTts.stop()
+                    updateLiveTranslateMuteState()
                     btnFullscreenPlay.text = strPlay
                     btnFullscreenPlay.setTextColor(android.graphics.Color.WHITE)
                     (btnFullscreenPlay.background as android.graphics.drawable.GradientDrawable).setStroke(4, android.graphics.Color.parseColor("#00BCFF"))
@@ -1781,6 +1979,7 @@ class MainActivity : AppCompatActivity() {
                         },
                         onStart = {
                             runOnUiThread {
+                                updateLiveTranslateMuteState()
                                 btnFullscreenPlay.text = strStop
                                 btnFullscreenPlay.setTextColor(android.graphics.Color.parseColor("#00FF00"))
                                 (btnFullscreenPlay.background as android.graphics.drawable.GradientDrawable).setStroke(4, android.graphics.Color.parseColor("#00FF00"))
@@ -1788,6 +1987,7 @@ class MainActivity : AppCompatActivity() {
                         },
                         onDone = {
                             runOnUiThread {
+                                updateLiveTranslateMuteState()
                                 btnFullscreenPlay.text = strPlay
                                 btnFullscreenPlay.setTextColor(android.graphics.Color.WHITE)
                                 (btnFullscreenPlay.background as android.graphics.drawable.GradientDrawable).setStroke(4, android.graphics.Color.parseColor("#00BCFF"))
@@ -1847,13 +2047,180 @@ class MainActivity : AppCompatActivity() {
 
         pendingDraftDialog = currentTextInputDialog
     }
-    private fun showTextInputDialog(initialText: String = "") {
+    // 🌟 统一封装弹窗内的 5 级 DSP 语音输入按钮（三处弹窗共用，彻底消除逻辑分叉与极速点击竞态）
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachDialogVoiceInput(
+        micBtn: TextView,
+        density: Float,
+        isDialogShowing: () -> Boolean,
+        getTargetEditText: () -> EditText,
+        getSourceLangName: () -> String,
+        getActiveColorHex: () -> String,
+        onRestoreNormalUi: (() -> Unit)? = null,
+        onTargetVisualError: (EditText, String) -> Unit
+    ) {
+        var isPressActive = false
+        var isValidPress = false
+
+        micBtn.setOnTouchListener { v, event ->
+            val bg = micBtn.background as GradientDrawable
+
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    if (!checkAudioPermission()) {
+                        isValidPress = false
+                        requestAudioPermission()
+                        Toast.makeText(this@MainActivity, "⚠️ 请先授予麦克风权限", Toast.LENGTH_SHORT).show()
+                        return@setOnTouchListener true
+                    }
+                    if (isDialogRecording || isProcessingAudio) {
+                        isValidPress = false
+                        return@setOnTouchListener true
+                    }
+
+                    v.parent.requestDisallowInterceptTouchEvent(true)
+                    isValidPress = true
+                    isPressActive = true
+                    isDialogRecording = true
+                    triggerVibration(50)
+
+                    micBtn.text = "🔴"
+                    bg.setStroke((2 * density).toInt(), Color.parseColor("#FF4444"))
+                    micBtn.animate().scaleX(0.85f).scaleY(0.85f).setDuration(150).start()
+
+                    edgeTts.pingServer()
+                    aiEngine.prewarmConnections()
+                    if (edgeTts.isSpeaking) {
+                        edgeTts.stop()
+                        updateLiveTranslateMuteState()
+                        resetIsland()
+                    }
+
+                    val startRecordingTask = {
+                        runOnUiThread {
+                            if (isPressActive && isDialogRecording && isDialogShowing() && !isDestroyed && !isFinishing) {
+                                audioProcessor.startRecording()
+                            } else {
+                                isDialogRecording = false
+                                micBtn.text = "🎙️"
+                                bg.setStroke((2 * density).toInt(), Color.parseColor(getActiveColorHex()))
+                                onRestoreNormalUi?.invoke()
+                                if (isLiveTranslateEnabled && !isCurrentlyRecordingClassic && !edgeTts.isSpeaking) {
+                                    geminiLiveEngine?.restoreHardwareMic()
+                                }
+                            }
+                        }
+                    }
+
+                    if (geminiLiveEngine != null) {
+                        geminiLiveEngine?.suspendHardwareMic { startRecordingTask() }
+                    } else {
+                        startRecordingTask()
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.parent.requestDisallowInterceptTouchEvent(false)
+                    if (!isValidPress) return@setOnTouchListener true
+                    isValidPress = false
+                    isPressActive = false
+
+                    if (micBtn.text == "⏳") return@setOnTouchListener true
+                    if (!isDialogRecording) {
+                        // 若已由 onStop() 提前中止录音，仅复位按钮外观，不再重复走停止采集流程
+                        micBtn.text = "🎙️"
+                        micBtn.animate().scaleX(1.0f).scaleY(1.0f).setDuration(150).start()
+                        bg.setStroke((2 * density).toInt(), Color.parseColor(getActiveColorHex()))
+                        onRestoreNormalUi?.invoke()
+                        return@setOnTouchListener true
+                    }
+
+                    triggerVibration(30)
+                    micBtn.text = "⏳"
+                    bg.setStroke((2 * density).toInt(), Color.parseColor("#FFFF00"))
+                    micBtn.animate().scaleX(1.0f).scaleY(1.0f).setDuration(150).start()
+
+                    // 在松手瞬间锁定目标输入框和识别语种，防止异步识别期间用户切换焦点
+                    val targetEdit = getTargetEditText()
+                    val sourceLangName = getSourceLangName()
+                    val asrLangCode = AppConstants.LANG_CODES[sourceLangName] ?: "en"
+
+                    Thread {
+                        val wavData = try { audioProcessor.stopAndProcess() } catch (e: Exception) { null }
+                        runOnUiThread {
+                            if (isDestroyed || isFinishing) return@runOnUiThread
+
+                            val restoreUiAndHardware = {
+                                micBtn.text = "🎙️"
+                                (micBtn.background as? GradientDrawable)?.setStroke((2 * density).toInt(), Color.parseColor(getActiveColorHex()))
+                                isDialogRecording = false
+                                onRestoreNormalUi?.invoke()
+                                if (isLiveTranslateEnabled && !isCurrentlyRecordingClassic && !edgeTts.isSpeaking) {
+                                    geminiLiveEngine?.restoreHardwareMic()
+                                }
+                            }
+
+                            if (wavData == null) {
+                                if (isDialogShowing()) {
+                                    Toast.makeText(this@MainActivity, "⚠️ 录音太短，未识别到声音", Toast.LENGTH_SHORT).show()
+                                    onTargetVisualError(targetEdit, "#FFA500")
+                                }
+                                restoreUiAndHardware()
+                                return@runOnUiThread
+                            }
+
+                            aiEngine.transcribeAudio(wavData, asrLangCode) { asrSuccess, rawText ->
+                                if (isDestroyed || isFinishing || !isDialogShowing()) {
+                                    restoreUiAndHardware()
+                                    return@transcribeAudio
+                                }
+
+                                if (asrSuccess) {
+                                    val text = rawText.replace(Regex("<\\|.*?\\|>"), "").trim()
+                                    if (text.isNotBlank() && !isHallucination(text)) {
+                                        // 单行框自动去除换行；多行框支持选中区替换 / 光标处插入
+                                        val isSingleLineTarget = (targetEdit.inputType and android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE) == 0
+                                        val cleanInsert = if (isSingleLineTarget) text.replace("\n", " ") else text
+                                        val rawStart = targetEdit.selectionStart
+                                        val rawEnd = targetEdit.selectionEnd
+                                        val start = if (rawStart >= 0 && rawEnd >= 0) minOf(rawStart, rawEnd) else targetEdit.text.length
+                                        val end = if (rawStart >= 0 && rawEnd >= 0) maxOf(rawStart, rawEnd) else targetEdit.text.length
+                                        targetEdit.text.replace(start, end, cleanInsert)
+                                        targetEdit.setSelection((start + cleanInsert.length).coerceAtMost(targetEdit.text.length))
+                                        triggerVibration(50)
+                                    } else {
+                                        Toast.makeText(this@MainActivity, "🎯 已过滤无效杂音", Toast.LENGTH_SHORT).show()
+                                        onTargetVisualError(targetEdit, "#FF4444")
+                                    }
+                                } else {
+                                    Toast.makeText(this@MainActivity, "❌ 识别失败，请检查网络", Toast.LENGTH_SHORT).show()
+                                }
+                                restoreUiAndHardware()
+                            }
+                        }
+                    }.start()
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+    private fun showTextInputDialog(initialText: String = "", initialNoteId: String? = null) {
         currentTextInputDialog?.dismiss()
 
         val context = this
+        val density = context.resources.displayMetrics.density
+        val screenHeight = context.resources.displayMetrics.heightPixels
+
+        // 🌟 多分辨率自适应聚焦框高度：占屏幕 36%，保底 268dp 让上下两组按钮留出充足间距，封顶 390dp 兼容大屏
+        val minBoxHeight = (268 * density).toInt()
+        val maxBoxHeight = (390 * density).toInt()
+        val focusedBoxHeight = (screenHeight * 0.36f).toInt().coerceIn(minBoxHeight, maxBoxHeight)
+
         val layout = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(60, 50, 60, 50)
+            setPadding((15 * density).toInt(), (14 * density).toInt(), (15 * density).toInt(), (12 * density).toInt())
             layoutTransition = android.animation.LayoutTransition()
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#1A1A1B"))
@@ -1862,21 +2229,42 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        var topNotebookBtn: TextView? = null
+
         class ModuleUI(
             val root: LinearLayout,
             val title: TextView,
             val inputRow: LinearLayout,
             val et: EditText,
             val btnContainer: LinearLayout,
-            val speakerBtn: TextView
-        )
+            val speakerBtn: TextView,
+            val saveInPlaceBtn: TextView,
+            val activeColor: String
+        ) {
+            var boundNoteId: String? = null
+
+            // 🌟 更新关联笔记状态：已绑定时点亮 📥 边框，未绑定时恢复暗灰边框
+            fun bindNote(noteId: String?) {
+                boundNoteId = noteId
+                val isBound = !noteId.isNullOrBlank()
+                saveInPlaceBtn.background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor(if (isBound) "#252526" else "#1A1A1B"))
+                    setStroke(
+                        if (isBound) (2 * density).toInt() else (1.5f * density).toInt(),
+                        Color.parseColor(if (isBound) activeColor else "#555555")
+                    )
+                }
+                saveInPlaceBtn.alpha = if (isBound) 1.0f else 0.75f
+            }
+        }
 
         fun createInputModule(titleText: String, isTop: Boolean, activeColor: String): ModuleUI {
             val moduleLayout = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutTransition = android.animation.LayoutTransition()
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = 50
+                    bottomMargin = (10 * density).toInt()
                 }
             }
 
@@ -1884,10 +2272,40 @@ class MainActivity : AppCompatActivity() {
                 text = titleText
                 setTextColor(android.graphics.Color.parseColor(activeColor))
                 textSize = 14f
-                setPadding(10, 0, 0, 15)
                 setTypeface(null, android.graphics.Typeface.BOLD)
             }
-            moduleLayout.addView(title)
+
+            if (isTop) {
+                // 🌟 顶部标题行：左侧标题自适应宽度，右侧常驻圆形 📚 笔记本入口
+                val headerRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                    setPadding(10, 0, 0, 12)
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                }
+                title.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = (10 * density).toInt()
+                }
+                val notebookSize = (36 * density).toInt()
+                val btnNotebook = TextView(context).apply {
+                    text = "📚"
+                    textSize = 16f
+                    gravity = android.view.Gravity.CENTER
+                    layoutParams = LinearLayout.LayoutParams(notebookSize, notebookSize)
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(Color.parseColor("#252526"))
+                        setStroke((1.5f * density).toInt(), Color.parseColor("#00BCFF"))
+                    }
+                }
+                topNotebookBtn = btnNotebook
+                headerRow.addView(title)
+                headerRow.addView(btnNotebook)
+                moduleLayout.addView(headerRow)
+            } else {
+                title.setPadding(10, 0, 0, 12)
+                moduleLayout.addView(title)
+            }
 
             val inputRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -1903,12 +2321,13 @@ class MainActivity : AppCompatActivity() {
                 setHintTextColor(android.graphics.Color.parseColor("#555555"))
                 setTextColor(android.graphics.Color.WHITE)
                 textSize = 16f
-                setPadding(35, 30, 35, 30)
+                setPadding(30, 24, 30, 24)
                 gravity = android.view.Gravity.TOP or android.view.Gravity.START
                 inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                maxLines = 18
+                isVerticalScrollBarEnabled = true
+                scrollBarStyle = View.SCROLLBARS_INSIDE_INSET
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginEnd = 25
+                    marginEnd = (4 * density).toInt()
                 }
                 background = android.graphics.drawable.GradientDrawable().apply {
                     setColor(android.graphics.Color.parseColor("#0F0F0F"))
@@ -1917,15 +2336,25 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            val density = context.resources.displayMetrics.density
-            val btnSize = (45 * density).toInt()
-            val smallBtnSize = (38 * density).toInt()
+            // 🌟 框内文字滚动防抢断：当文字超出固定框高度时，允许在框内独立上下滑动浏览
+            et.setOnTouchListener { v, event ->
+                if (et.hasFocus() && (et.canScrollVertically(1) || et.canScrollVertically(-1))) {
+                    v.parent.requestDisallowInterceptTouchEvent(true)
+                    if (event.action == MotionEvent.ACTION_UP || event.action == MotionEvent.ACTION_CANCEL) {
+                        v.parent.requestDisallowInterceptTouchEvent(false)
+                    }
+                }
+                false
+            }
+
+            val btnSize = (40 * density).toInt()
+            val smallBtnSize = (34 * density).toInt()
 
             val btnContainer = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutTransition = android.animation.LayoutTransition()
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT).apply {
-                    marginStart = (12 * density).toInt()
+                    marginStart = (8 * density).toInt()
                 }
             }
 
@@ -1934,11 +2363,12 @@ class MainActivity : AppCompatActivity() {
                 gravity = android.view.Gravity.CENTER_HORIZONTAL
             }
 
-            val btnSave = TextView(context).apply {
+            // 1. ➕ 另存新档
+            val btnSaveAsNew = TextView(context).apply {
                 text = "➕"
-                textSize = 18f
+                textSize = 15f
                 gravity = android.view.Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(smallBtnSize, smallBtnSize).apply { bottomMargin = (10 * density).toInt() }
+                layoutParams = LinearLayout.LayoutParams(smallBtnSize, smallBtnSize).apply { bottomMargin = (5 * density).toInt() }
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
                     setColor(Color.parseColor("#1A1A1B"))
@@ -1946,9 +2376,18 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            val btnNotebook = TextView(context).apply {
-                text = "📑"
-                textSize = 18f
+            // 2. 📥 原地保存（更新已关联笔记，未关联时智能存为新条并绑定）
+            val btnSaveInPlace = TextView(context).apply {
+                text = "📥"
+                textSize = 15f
+                gravity = android.view.Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(smallBtnSize, smallBtnSize).apply { bottomMargin = (5 * density).toInt() }
+            }
+
+            // 3. 🧹 清空当前输入框
+            val btnClearBox = TextView(context).apply {
+                text = "🧹"
+                textSize = 15f
                 gravity = android.view.Gravity.CENTER
                 layoutParams = LinearLayout.LayoutParams(smallBtnSize, smallBtnSize)
                 background = GradientDrawable().apply {
@@ -1957,8 +2396,10 @@ class MainActivity : AppCompatActivity() {
                     setStroke((1.5f * density).toInt(), Color.parseColor("#555555"))
                 }
             }
-            topBtnGroup.addView(btnSave)
-            topBtnGroup.addView(btnNotebook)
+
+            topBtnGroup.addView(btnSaveAsNew)
+            topBtnGroup.addView(btnSaveInPlace)
+            topBtnGroup.addView(btnClearBox)
 
             val spacer = android.widget.Space(context).apply {
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
@@ -1975,9 +2416,9 @@ class MainActivity : AppCompatActivity() {
             // ==========================================
             val micBtn = TextView(context).apply {
                 text = "🎙️"
-                textSize = 20f
+                textSize = 18f
                 gravity = android.view.Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(btnSize, btnSize).apply { bottomMargin = (12 * density).toInt() }
+                layoutParams = LinearLayout.LayoutParams(btnSize, btnSize).apply { bottomMargin = (6 * density).toInt() }
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
                     setColor(Color.parseColor("#252526"))
@@ -1985,112 +2426,38 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            micBtn.setOnTouchListener { v, event ->
-                val bg = micBtn.background as GradientDrawable
-                when (event.action) {
-                    MotionEvent.ACTION_DOWN -> {
-                        if (!checkAudioPermission()) {
-                            requestAudioPermission()
-                            Toast.makeText(context, "⚠️ 请先授予麦克风权限", Toast.LENGTH_SHORT).show()
-                            return@setOnTouchListener true
-                        }
-                        // 如果正在录音，其他按键全部失效
-                        if (isDialogRecording) return@setOnTouchListener true
-
-                        v.parent.requestDisallowInterceptTouchEvent(true)
-
-                        isDialogRecording = true
-                        triggerVibration(50)
-
-                        micBtn.text = "🔴"
-                        bg.setStroke((2 * density).toInt(), Color.parseColor("#FF4444"))
-                        micBtn.animate().scaleX(0.85f).scaleY(0.85f).setDuration(150).start()
-
-                        edgeTts.stop()
-                        val startRecordingTask = { audioProcessor.startRecording() }
-                        if (geminiLiveEngine != null) {
-                            geminiLiveEngine?.suspendHardwareMic { startRecordingTask() }
-                        } else {
-                            startRecordingTask()
-                        }
-                        true
+            attachDialogVoiceInput(
+                micBtn = micBtn,
+                density = density,
+                isDialogShowing = { currentTextInputDialog?.isShowing == true },
+                getTargetEditText = { et },
+                getSourceLangName = { if (isTop) ptLangName else myLangName },
+                getActiveColorHex = { activeColor },
+                onTargetVisualError = { targetEt, errColor ->
+                    targetEt.background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#0F0F0F"))
+                        setStroke(4, Color.parseColor(errColor))
+                        cornerRadius = 20f
                     }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        v.parent.requestDisallowInterceptTouchEvent(false)
-                        if (!isDialogRecording || micBtn.text == "⏳") return@setOnTouchListener true
-
-                        triggerVibration(30)
-                        micBtn.text = "⏳"
-                        bg.setStroke((2 * density).toInt(), Color.parseColor("#FFFF00"))
-                        micBtn.animate().scaleX(1.0f).scaleY(1.0f).setDuration(150).start()
-
-                        Thread {
-                            val wavData = try { audioProcessor.stopAndProcess() } catch (e: Exception) { null }
-                            runOnUiThread {
-                                if (isDestroyed || isFinishing) return@runOnUiThread
-
-                                val restoreUiAndHardware = {
-                                    micBtn.text = "🎙️"
-                                    bg.setStroke((2 * density).toInt(), Color.parseColor(activeColor))
-                                    isDialogRecording = false
-                                    if (isLiveTranslateEnabled) geminiLiveEngine?.restoreHardwareMic()
-                                }
-
-                                if (wavData == null) {
-                                    Toast.makeText(context, "⚠️ 录音太短，未识别到声音", Toast.LENGTH_SHORT).show()
-                                    et.background = GradientDrawable().apply { setColor(Color.parseColor("#0F0F0F")); setStroke(4, Color.parseColor("#FFA500")); cornerRadius = 20f }
-                                    et.postDelayed({ et.background = GradientDrawable().apply { setColor(Color.parseColor("#0F0F0F")); setStroke(if (et.hasFocus()) 5 else 2, Color.parseColor(if (et.hasFocus()) activeColor else "#444444")); cornerRadius = 20f } }, 1500)
-                                    restoreUiAndHardware()
-                                    return@runOnUiThread
-                                }
-
-                                val sourceLangName = if (isTop) ptLangName else myLangName
-                                val asrLangCode = AppConstants.LANG_CODES[sourceLangName] ?: "en"
-
-                                aiEngine.transcribeAudio(wavData, asrLangCode) { asrSuccess, rawText ->
-                                    if (isDestroyed || isFinishing || currentTextInputDialog?.isShowing != true) {
-                                        restoreUiAndHardware()
-                                        return@transcribeAudio
-                                    }
-
-                                    if (asrSuccess) {
-                                        val text = rawText.replace(Regex("<\\|.*?\\|>"), "").trim()
-
-                                        // 🌟 新增：专属“提示词幻觉”拦截器 (防 AI 精神错乱复读)
-                                        val isPromptHallucination = text.contains("准确识别") && text.contains("标点符号") ||
-                                                text.contains("This is an English") ||
-                                                text.contains("Ensure correct capitalization")
-
-                                        if (text.isNotBlank() && !isHallucination(text) && !isPromptHallucination) {
-                                            val cursorPosition = if (et.selectionStart >= 0) et.selectionStart else et.text.length
-                                            et.text.insert(cursorPosition, text)
-                                            et.setSelection(et.selectionStart)
-                                            triggerVibration(50)
-                                        } else {
-                                            Toast.makeText(context, "🎯 已过滤无效杂音", Toast.LENGTH_SHORT).show()
-                                            et.background = GradientDrawable().apply { setColor(Color.parseColor("#0F0F0F")); setStroke(4, Color.parseColor("#FF4444")); cornerRadius = 20f }
-                                            et.postDelayed({ et.background = GradientDrawable().apply { setColor(Color.parseColor("#0F0F0F")); setStroke(if (et.hasFocus()) 5 else 2, Color.parseColor(if (et.hasFocus()) activeColor else "#444444")); cornerRadius = 20f } }, 1500)
-                                        }
-                                    } else {
-                                        Toast.makeText(context, "❌ 识别失败，请检查网络", Toast.LENGTH_SHORT).show()
-                                    }
-                                    restoreUiAndHardware()
-                                }
+                    targetEt.postDelayed({
+                        if (!isDestroyed && !isFinishing) {
+                            targetEt.background = GradientDrawable().apply {
+                                setColor(Color.parseColor("#0F0F0F"))
+                                setStroke(if (targetEt.hasFocus()) 5 else 2, Color.parseColor(if (targetEt.hasFocus()) activeColor else "#444444"))
+                                cornerRadius = 20f
                             }
-                        }.start()
-                        true
-                    }
-                    else -> false
+                        }
+                    }, 1500)
                 }
-            }
+            )
             // ==========================================
 
             val speakerBtn = TextView(context).apply {
                 text = "🔊"
-                textSize = 20f
+                textSize = 18f
                 gravity = android.view.Gravity.CENTER
                 visibility = View.GONE
-                layoutParams = LinearLayout.LayoutParams(btnSize, btnSize).apply { bottomMargin = (12 * density).toInt() }
+                layoutParams = LinearLayout.LayoutParams(btnSize, btnSize).apply { bottomMargin = (6 * density).toInt() }
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
                     setColor(Color.parseColor("#252526"))
@@ -2100,7 +2467,7 @@ class MainActivity : AppCompatActivity() {
 
             val sendBtn = TextView(context).apply {
                 text = "🚀"
-                textSize = 20f
+                textSize = 18f
                 gravity = android.view.Gravity.CENTER
                 layoutParams = LinearLayout.LayoutParams(btnSize, btnSize)
                 background = GradientDrawable().apply {
@@ -2114,7 +2481,18 @@ class MainActivity : AppCompatActivity() {
             bottomBtnGroup.addView(speakerBtn)
             bottomBtnGroup.addView(sendBtn)
 
-            btnSave.setOnClickListener {
+            btnContainer.addView(topBtnGroup)
+            btnContainer.addView(spacer)
+            btnContainer.addView(bottomBtnGroup)
+            inputRow.addView(et)
+            inputRow.addView(btnContainer)
+            moduleLayout.addView(inputRow)
+
+            val moduleUi = ModuleUI(moduleLayout, title, inputRow, et, btnContainer, speakerBtn, btnSaveInPlace, activeColor)
+            moduleUi.bindNote(null)
+
+            // ➕ 另存新档：始终在笔记本顶部新建一条，并把输入框绑定到这个新档
+            btnSaveAsNew.setOnClickListener {
                 val content = et.text.toString().trim()
                 if (content.isEmpty()) {
                     triggerVibration(20)
@@ -2126,31 +2504,97 @@ class MainActivity : AppCompatActivity() {
                 }.start()
 
                 val rawTitle = content.replace("\n", " ").take(8)
-                val title = if (content.length > 8) "$rawTitle..." else rawTitle
+                val noteTitle = if (content.length > 8) "$rawTitle..." else rawTitle
                 val timeFormatter = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault())
                 val timeStr = timeFormatter.format(java.util.Date())
+                val newId = java.util.UUID.randomUUID().toString()
 
                 val array = getNotebookData()
                 val newObj = org.json.JSONObject().apply {
-                    put("id", java.util.UUID.randomUUID().toString())
-                    put("title", title)
+                    put("id", newId)
+                    put("title", noteTitle)
                     put("content", content)
                     put("timestamp", timeStr)
                 }
                 val newArray = org.json.JSONArray()
                 newArray.put(newObj)
                 for (i in 0 until array.length()) newArray.put(array.getJSONObject(i))
-                heavyTaskExecutor.execute { try { java.io.File(filesDir, "kane_notebook.json").writeText(newArray.toString(), Charsets.UTF_8) } catch (e: Exception) {} }
+                saveNotebookDataAsync(newArray)
+                moduleUi.bindNote(newId)
                 triggerVibration(40)
-                Toast.makeText(context, "✅ 已存入笔记本", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "✅ 已另存为新笔记", Toast.LENGTH_SHORT).show()
             }
 
-            btnNotebook.setOnClickListener {
-                triggerVibration(30)
-                showNotebookSubDialog { content ->
-                    et.setText(content)
-                    et.setSelection(et.text.length)
+            // 📥 原地保存：更新已绑定的原笔记（保留原自定义标题）；若未绑定或原笔记已删，则智能新建并绑定
+            btnSaveInPlace.setOnClickListener {
+                val content = et.text.toString().trim()
+                if (content.isEmpty()) {
+                    triggerVibration(20)
+                    Toast.makeText(context, "⚠️ 请先输入文字", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
                 }
+                it.animate().scaleX(0.8f).scaleY(0.8f).setDuration(100).withEndAction {
+                    it.animate().scaleX(1f).scaleY(1f).setDuration(100).start()
+                }.start()
+
+                val timeFormatter = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault())
+                val timeStr = timeFormatter.format(java.util.Date())
+                val array = getNotebookData()
+                val targetId = moduleUi.boundNoteId
+
+                if (!targetId.isNullOrBlank()) {
+                    var updated = false
+                    for (i in 0 until array.length()) {
+                        val item = array.optJSONObject(i) ?: continue
+                        if (item.optString("id") == targetId) {
+                            item.put("content", content)
+                            item.put("timestamp", timeStr)
+                            updated = true
+                            break
+                        }
+                    }
+                    if (updated) {
+                        saveNotebookDataAsync(array)
+                        triggerVibration(40)
+                        Toast.makeText(context, "✅ 已原地保存更新", Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
+                }
+
+                // 未绑定或原笔记已被删除：自动新建并绑定
+                val rawTitle = content.replace("\n", " ").take(8)
+                val noteTitle = if (content.length > 8) "$rawTitle..." else rawTitle
+                val newId = java.util.UUID.randomUUID().toString()
+                val newObj = org.json.JSONObject().apply {
+                    put("id", newId)
+                    put("title", noteTitle)
+                    put("content", content)
+                    put("timestamp", timeStr)
+                }
+                val newArray = org.json.JSONArray()
+                newArray.put(newObj)
+                for (i in 0 until array.length()) newArray.put(array.getJSONObject(i))
+                saveNotebookDataAsync(newArray)
+                moduleUi.bindNote(newId)
+                triggerVibration(40)
+                Toast.makeText(context, if (targetId.isNullOrBlank()) "✅ 已存入笔记本" else "✅ 原笔记不存在，已存入新笔记", Toast.LENGTH_SHORT).show()
+            }
+
+            // 🧹 清空当前输入框 & 解除笔记绑定
+            btnClearBox.setOnClickListener {
+                triggerVibration(20)
+                it.animate().scaleX(0.8f).scaleY(0.8f).setDuration(100).withEndAction {
+                    it.animate().scaleX(1f).scaleY(1f).setDuration(100).start()
+                }.start()
+                if (edgeTts.isSpeaking) {
+                    edgeTts.stop()
+                    updateLiveTranslateMuteState()
+                    speakerBtn.text = "🔊"
+                    (speakerBtn.background as GradientDrawable).setColor(Color.parseColor("#252526"))
+                    (speakerBtn.background as GradientDrawable).setStroke((2 * density).toInt(), Color.parseColor(activeColor))
+                }
+                et.setText("")
+                moduleUi.bindNote(null)
             }
 
             speakerBtn.setOnClickListener {
@@ -2160,6 +2604,7 @@ class MainActivity : AppCompatActivity() {
                 triggerVibration(40)
                 if (edgeTts.isSpeaking) {
                     edgeTts.stop()
+                    updateLiveTranslateMuteState()
                     speakerBtn.text = "🔊"
                     (speakerBtn.background as GradientDrawable).setColor(Color.parseColor("#252526"))
                     (speakerBtn.background as GradientDrawable).setStroke((2 * density).toInt(), Color.parseColor(activeColor))
@@ -2171,8 +2616,8 @@ class MainActivity : AppCompatActivity() {
                     val forceHeadset = isTop && isHeadsetPluggedIn()
                     edgeTts.speak(input, voiceId, forceHeadset,
                         onNodeSelected = { _ -> runOnUiThread { speakerBtn.text = "⏳"; (speakerBtn.background as GradientDrawable).setColor(Color.parseColor("#121212")) } },
-                        onStart = { runOnUiThread { speakerBtn.text = "⏹️"; (speakerBtn.background as GradientDrawable).setColor(Color.parseColor("#331111")); (speakerBtn.background as GradientDrawable).setStroke((2 * density).toInt(), Color.parseColor("#FF4444")) } },
-                        onDone = { runOnUiThread { speakerBtn.text = "🔊"; (speakerBtn.background as GradientDrawable).setColor(Color.parseColor("#252526")); (speakerBtn.background as GradientDrawable).setStroke((2 * density).toInt(), Color.parseColor(activeColor)) } }
+                        onStart = { runOnUiThread { updateLiveTranslateMuteState(); speakerBtn.text = "⏹️"; (speakerBtn.background as GradientDrawable).setColor(Color.parseColor("#331111")); (speakerBtn.background as GradientDrawable).setStroke((2 * density).toInt(), Color.parseColor("#FF4444")) } },
+                        onDone = { runOnUiThread { updateLiveTranslateMuteState(); speakerBtn.text = "🔊"; (speakerBtn.background as GradientDrawable).setColor(Color.parseColor("#252526")); (speakerBtn.background as GradientDrawable).setStroke((2 * density).toInt(), Color.parseColor(activeColor)) } }
                     )
                 }
             }
@@ -2182,6 +2627,8 @@ class MainActivity : AppCompatActivity() {
                 if (input.isNotEmpty()) {
                     triggerVibration(50)
                     edgeTts.stop()
+                    updateLiveTranslateMuteState()
+                    moduleUi.bindNote(null)
                     try {
                         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
                         imm.hideSoftInputFromWindow(et.windowToken, 0)
@@ -2191,13 +2638,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            btnContainer.addView(topBtnGroup)
-            btnContainer.addView(spacer)
-            btnContainer.addView(bottomBtnGroup)
-            inputRow.addView(et)
-            inputRow.addView(btnContainer)
-            moduleLayout.addView(inputRow)
-            return ModuleUI(moduleLayout, title, inputRow, et, btnContainer, speakerBtn)
+            return moduleUi
         }
 
         val topModule = createInputModule("✍️ 对方文字输入【 ${ptLangName} 】", isTop = true, activeColor = "#00BCFF")
@@ -2210,7 +2651,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = android.view.Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = 20
+                topMargin = (4 * density).toInt()
             }
             visibility = View.GONE
         }
@@ -2224,7 +2665,7 @@ class MainActivity : AppCompatActivity() {
             setTypeface(null, android.graphics.Typeface.BOLD)
             gravity = android.view.Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setPadding(0, 20, 0, 10)
+            setPadding(0, 14, 0, 8)
             setOnClickListener {
                 triggerVibration(20)
                 if (universalFontSize > 12f) {
@@ -2242,7 +2683,7 @@ class MainActivity : AppCompatActivity() {
             setTypeface(null, android.graphics.Typeface.BOLD)
             gravity = android.view.Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setPadding(0, 20, 0, 10)
+            setPadding(0, 14, 0, 8)
             setOnClickListener {
                 val isTopActive = topModule.inputRow.visibility == View.VISIBLE
                 val activeModule = if (isTopActive) topModule else bottomModule
@@ -2274,7 +2715,7 @@ class MainActivity : AppCompatActivity() {
             setTypeface(null, android.graphics.Typeface.BOLD)
             gravity = android.view.Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setPadding(0, 20, 0, 10)
+            setPadding(0, 14, 0, 8)
             setOnClickListener {
                 triggerVibration(20)
                 if (universalFontSize < 36f) {
@@ -2300,7 +2741,11 @@ class MainActivity : AppCompatActivity() {
             topModule.title.text = "✍️ 对方文字输入【 ${ptLangName} 】"
             topModule.inputRow.visibility = View.VISIBLE
             topModule.btnContainer.visibility = View.VISIBLE
-            topModule.et.minLines = 12
+            // 🌟 锁定固定高度 + 取消行数限制，缩放字号时只换行不撑爆弹窗
+            topModule.et.minLines = 1
+            topModule.et.maxLines = Int.MAX_VALUE
+            topModule.et.layoutParams = (topModule.et.layoutParams as LinearLayout.LayoutParams).apply { height = focusedBoxHeight }
+            topModule.btnContainer.layoutParams = (topModule.btnContainer.layoutParams as LinearLayout.LayoutParams).apply { height = focusedBoxHeight }
             bottomModule.inputRow.visibility = View.GONE
             bottomModule.title.text = "👉 点击切换：我方输入【 ${myLangName} 】"
             universalControlBar.visibility = View.VISIBLE
@@ -2311,7 +2756,11 @@ class MainActivity : AppCompatActivity() {
             bottomModule.title.text = "✍️ 我方文字输入【 ${myLangName} 】"
             bottomModule.inputRow.visibility = View.VISIBLE
             bottomModule.btnContainer.visibility = View.VISIBLE
-            bottomModule.et.minLines = 12
+            // 🌟 锁定固定高度 + 取消行数限制，缩放字号时只换行不撑爆弹窗
+            bottomModule.et.minLines = 1
+            bottomModule.et.maxLines = Int.MAX_VALUE
+            bottomModule.et.layoutParams = (bottomModule.et.layoutParams as LinearLayout.LayoutParams).apply { height = focusedBoxHeight }
+            bottomModule.btnContainer.layoutParams = (bottomModule.btnContainer.layoutParams as LinearLayout.LayoutParams).apply { height = focusedBoxHeight }
             topModule.inputRow.visibility = View.GONE
             topModule.title.text = "👉 点击切换：对方输入【 ${ptLangName} 】"
             universalControlBar.visibility = View.VISIBLE
@@ -2321,14 +2770,35 @@ class MainActivity : AppCompatActivity() {
             topModule.title.text = "✍️ 对方文字输入【 ${ptLangName} 】"
             topModule.inputRow.visibility = View.VISIBLE
             topModule.btnContainer.visibility = View.GONE
+            topModule.et.layoutParams = (topModule.et.layoutParams as LinearLayout.LayoutParams).apply {
+                height = LinearLayout.LayoutParams.WRAP_CONTENT
+            }
             topModule.et.minLines = 2
+            topModule.et.maxLines = 4
 
             bottomModule.title.text = "✍️ 我方文字输入【 ${myLangName} 】"
             bottomModule.inputRow.visibility = View.VISIBLE
             bottomModule.btnContainer.visibility = View.GONE
+            bottomModule.et.layoutParams = (bottomModule.et.layoutParams as LinearLayout.LayoutParams).apply {
+                height = LinearLayout.LayoutParams.WRAP_CONTENT
+            }
             bottomModule.et.minLines = 2
+            bottomModule.et.maxLines = 4
 
             universalControlBar.visibility = View.GONE
+        }
+
+        // 🌟 右上角常驻 📚 笔记本点击：自动填入当前聚焦输入框（若尚未聚焦任一框，默认展开下方我方框并填入）
+        topNotebookBtn?.setOnClickListener {
+            triggerVibration(30)
+            showNotebookSubDialog { noteId, content ->
+                val isTopActive = (topModule.inputRow.visibility == View.VISIBLE && bottomModule.inputRow.visibility == View.GONE)
+                val targetModule = if (isTopActive) topModule else bottomModule
+                if (isTopActive) switchToTopFocus() else switchToBottomFocus()
+                targetModule.et.setText(content)
+                targetModule.et.setSelection(content.length)
+                targetModule.bindNote(noteId)
+            }
         }
 
         fun bindModuleEvents(module: ModuleUI, isTop: Boolean, activeColor: String) {
@@ -2369,11 +2839,13 @@ class MainActivity : AppCompatActivity() {
             if (lastActiveInputIsTop) {
                 topModule.et.setText(initialText)
                 topModule.et.setSelection(initialText.length)
+                topModule.bindNote(initialNoteId)
                 switchToTopFocus()
                 updateSpeakerState(topModule, topModule.et.hasFocus(), initialText)
             } else {
                 bottomModule.et.setText(initialText)
                 bottomModule.et.setSelection(initialText.length)
+                bottomModule.bindNote(initialNoteId)
                 switchToBottomFocus()
                 updateSpeakerState(bottomModule, bottomModule.et.hasFocus(), initialText)
             }
@@ -2397,13 +2869,19 @@ class MainActivity : AppCompatActivity() {
         // 🌟 航天级善后机制：弹窗销毁时，清理所有残留锁定状态
         currentTextInputDialog?.setOnDismissListener {
             edgeTts.stop()
+            updateLiveTranslateMuteState()
             isDialogRecording = false // 重置并发锁
             if (isLiveTranslateEnabled && geminiLiveEngine != null && !isCurrentlyRecordingClassic) {
                 geminiLiveEngine?.restoreHardwareMic()
             }
         }
 
-        if (!isFinishing && !isDestroyed) currentTextInputDialog?.show()
+        if (!isFinishing && !isDestroyed) {
+            currentTextInputDialog?.show()
+            // 🌟 强制把弹窗宽度撑到屏幕宽度的 92%，在各种分辨率手机上都能让文字框尽量宽敞
+            val dialogWidth = (resources.displayMetrics.widthPixels * 0.92).toInt()
+            currentTextInputDialog?.window?.setLayout(dialogWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
     }
 
     private fun loadSettings() {
@@ -2668,7 +3146,7 @@ class MainActivity : AppCompatActivity() {
                         newArray.put(newObj)
                         for (i in 0 until array.length()) newArray.put(array.getJSONObject(i))
 
-                        heavyTaskExecutor.execute { try { java.io.File(filesDir, "kane_notebook.json").writeText(newArray.toString(), Charsets.UTF_8) } catch (e: Exception) {} }
+                        saveNotebookDataAsync(newArray)
 
                         triggerVibration(40)
                         Toast.makeText(this, "✅ 已存入快捷笔记本", Toast.LENGTH_SHORT).show()
@@ -2694,6 +3172,17 @@ class MainActivity : AppCompatActivity() {
     private fun isHallucination(text: String): Boolean {
         val clean = text.trim().lowercase()
         if (clean.isEmpty()) return true
+        // 🌟 全局拦截 Whisper 在静音/纯底噪下偶发的提示词复读幻觉
+        if ((clean.contains("准确识别") && clean.contains("标点符号")) ||
+            clean.contains("普通话语音记录") ||
+            clean.contains("以下是普通话的句子") ||
+            clean.contains("english audio transcription") ||
+            clean.contains("ensure correct capitalization") ||
+            clean == "srpski jezik." || clean == "srpski jezik" ||
+            clean == "српски језик." || clean == "српски језик"
+        ) {
+            return true
+        }
         for (badWord in killerSet) if (clean.contains(badWord.lowercase())) return true
         return false
     }
@@ -2712,6 +3201,7 @@ class MainActivity : AppCompatActivity() {
                     if (isHallucination(text)) {
                         val noiseMsg = if (isTop) "🎯 Noise Filtered" else "🎯 已过滤杂音"
                         setIslandState(noiseMsg, "#888888", isTop = isTop)
+                        finishClassicRecordingCycle() // 🌟 过滤幻听后同样必须恢复同传状态
                         resetIslandDelayed()
                         return@transcribeAudio
                     }
@@ -2752,10 +3242,13 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     val fallbackMsg = if (isTop) "⚠️ Using Backup AI..." else "⚠️ 切换备用引擎..."
                     setIslandState(fallbackMsg, "#FFA500", isTop = isTop)
+                    if (aiEngine.lastGroqError.isNotBlank()) {
+                        Toast.makeText(this@MainActivity, "Groq 回退原因: ${aiEngine.lastGroqError}", Toast.LENGTH_LONG).show()
+                    }
 
                     // 🌟 终极报警：捕捉到模型死亡信号！弹出 Toast 强警告！
                     if (isModelDead) {
-                        Toast.makeText(this@MainActivity, "🚨 Groq当前模型已下架！请前往设置【拉取最新模型】，推荐尝试 GPT OSS 120B 或 llama-3.3-70B！", Toast.LENGTH_LONG).show()
+                        Toast.makeText(this@MainActivity, "🚨 Groq当前模型已下架！请前往设置【拉取最新模型】，推荐尝试 GPT OSS 120B！", Toast.LENGTH_LONG).show()
                     }
                 }
             }
@@ -2802,6 +3295,7 @@ class MainActivity : AppCompatActivity() {
                     if (voiceId.startsWith("hy-AM")) {
                         val noAudioMsg = if (isTop) "⚠️ No Audio Support" else "⚠️ 该语种暂不支持语音"
                         setIslandState(noAudioMsg, "#FFA500", isTop = isTop)
+                        finishClassicRecordingCycle() // 🌟 无语音支持同样必须恢复同传状态
                         resetIslandDelayed(3000L)
                     } else {
                         // 🌟 新增：注入 onNodeSelected 回调，在灵动岛展示节点分配情况
@@ -2820,6 +3314,7 @@ class MainActivity : AppCompatActivity() {
                                 tvDynamicIsland.setOnClickListener {
                                     triggerVibration(50)
                                     edgeTts.stop()
+                                    finishClassicRecordingCycle() // 🌟 手动掐断播报也要恢复同传
                                     resetIsland()
                                 }
                             },
@@ -2837,6 +3332,7 @@ class MainActivity : AppCompatActivity() {
                 }
             } else {
                 setIslandState(translated, "#FF4444", isTop = isTop)
+                finishClassicRecordingCycle() // 🌟 翻译报错失败，善后并恢复同传
                 resetIslandDelayed(3500L)
             }
         }
@@ -2921,6 +3417,7 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("ClickableViewAccessibility")
     private fun setupPushToTalkListener(button: TextView, isTop: Boolean) {
         var startY = 0f; var isCancelled = false
+        var isValidPress = false // 🌟 新增：防止无权限时 ACTION_UP 穿透覆盖提示
         val originalColor = if (isTop) "#00BCFF" else "#00E676"
 
         // 🌟 修复：引入安卓屏幕密度(dpi)计算，设定标准滑动物理距离（约 80dp）
@@ -2931,17 +3428,28 @@ class MainActivity : AppCompatActivity() {
 
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
+                    // 🌟 防快按竞态：上一轮 stopAndProcess() 尚未结束时，拦截新一轮按下，防止状态互踩
+                    if (isProcessingAudio) {
+                        isValidPress = false
+                        return@setOnTouchListener true
+                    }
                     if (!checkAudioPermission()) {
+                        isValidPress = false
                         triggerVibration(100)
                         requestAudioPermission()
                         Toast.makeText(this@MainActivity, "⚠️ 必须允许麦克风权限才能录音！", Toast.LENGTH_SHORT).show()
                         return@setOnTouchListener true
                     }
+                    isValidPress = true
+                    isClassicPressActive = true
                     edgeTts.pingServer()
                     aiEngine.prewarmConnections() // 👈 新增：手指刚按下，就让 AI 引擎在后台去“抢跑”铺路！
 
                     // 🌟 夺取底层麦克风控制权！彻底废弃 Thread.sleep，改为精准回调握手！
-                    if (edgeTts.isSpeaking) edgeTts.stop()
+                    if (edgeTts.isSpeaking) {
+                        edgeTts.stop()
+                        resetIsland()
+                    }
                     startY = event.y; isCancelled = false; triggerVibration(50)
 
                     val msg = if (isTop) "🔴 Listening..." else "🔴 翻译员正在聆听..."
@@ -2953,9 +3461,15 @@ class MainActivity : AppCompatActivity() {
                     isCurrentlyRecordingClassic = true
                     updateLiveTranslateMuteState() // 🌟 录音开始，瞬间静音同传
 
-                    // 🌟 脱去冗余的套娃线程，直接调用！
                     val startRecordingTask = {
-                        audioProcessor.startRecording()
+                        // 🌟 防极速点击幽灵录音：若 200ms 硬件等待期间用户已松手，绝不延迟开启麦克风
+                        runOnUiThread {
+                            if (isClassicPressActive && isCurrentlyRecordingClassic && !isDestroyed && !isFinishing) {
+                                audioProcessor.startRecording()
+                            } else if (isLiveTranslateEnabled && !isCurrentlyRecordingClassic && !edgeTts.isSpeaking) {
+                                geminiLiveEngine?.restoreHardwareMic()
+                            }
+                        }
                     }
 
                     if (geminiLiveEngine != null) {
@@ -2969,6 +3483,7 @@ class MainActivity : AppCompatActivity() {
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    if (!isValidPress) return@setOnTouchListener true
                     val deltaY = if (isTop) event.y - startY else startY - event.y
                     // 🌟 修复：使用动态计算的像素阈值，杜绝高分屏滑动迟钝问题
                     if (deltaY > cancelThreshold) {
@@ -2990,13 +3505,19 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (!isValidPress) return@setOnTouchListener true
+                    isValidPress = false
+                    val wasPressActive = isClassicPressActive
+                    isClassicPressActive = false
+
                     bg.setStroke(6, Color.parseColor(originalColor))
                     button.setTextColor(Color.parseColor(originalColor))
 
                     button.animate().scaleX(1.0f).scaleY(1.0f).alpha(1.0f)
                         .setDuration(300).setInterpolator(OvershootInterpolator(2.0f)).start()
 
-                    if (isProcessingAudio) return@setOnTouchListener true
+                    // 若已由 onStop() 提前中止录音，仅完成按钮外观复位，不再触发空提示
+                    if (!wasPressActive || isProcessingAudio) return@setOnTouchListener true
                     isProcessingAudio = true
 
                     Thread {
@@ -3048,6 +3569,30 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         super.onStop()
+        // 🌟 退后台时撤销残留的 3 分钟自动休眠定时器，避免切回 App 时误弹休眠提示
+        liveEngineIdleRunnable?.let { tvDynamicIsland.removeCallbacks(it) }
+
+        // 🌟 切后台/来电兜底：若用户正按住传统麦克风或弹窗麦克风，轻量级释放硬件并复位按钮 UI
+        if (isClassicPressActive || isCurrentlyRecordingClassic || isDialogRecording) {
+            isClassicPressActive = false
+            isCurrentlyRecordingClassic = false
+            isDialogRecording = false
+            isProcessingAudio = false
+            audioProcessor.cancelRecording()
+
+            btnTopMic.animate().cancel()
+            btnTopMic.scaleX = 1.0f; btnTopMic.scaleY = 1.0f; btnTopMic.alpha = 1.0f
+            (btnTopMic.background as? GradientDrawable)?.setStroke(6, Color.parseColor("#00BCFF"))
+            btnTopMic.setTextColor(Color.parseColor("#00BCFF"))
+
+            btnBottomMic.animate().cancel()
+            btnBottomMic.scaleX = 1.0f; btnBottomMic.scaleY = 1.0f; btnBottomMic.alpha = 1.0f
+            (btnBottomMic.background as? GradientDrawable)?.setStroke(6, Color.parseColor("#00E676"))
+            btnBottomMic.setTextColor(Color.parseColor("#00E676"))
+
+            if (!isLiveTranslateEnabled) resetIsland()
+        }
+
         // 🌟 锁屏或退到后台时，自动切断同传，保护隐私、电量与流量
         if (isLiveTranslateEnabled) {
             isLiveTranslateEnabled = false
@@ -3065,6 +3610,19 @@ class MainActivity : AppCompatActivity() {
     }
     override fun onDestroy() {
         edgeTts.stop()
+        try {
+            fallbackTts.stop()
+            fallbackTts.shutdown()
+        } catch (e: Exception) {}
+
+        audioDeviceCallback?.let { cb ->
+            try {
+                val am = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+                am.unregisterAudioDeviceCallback(cb)
+            } catch (e: Exception) {}
+            audioDeviceCallback = null
+        }
+
         geminiLiveEngine?.stop() // 👈 绝不遗留后台窃听器
         // 🌟 新增：航天级善后。彻底注销掉 3 分钟的休眠定时器，防止其在 Activity 死亡后被幽灵唤醒！
         liveEngineIdleRunnable?.let { tvDynamicIsland.removeCallbacks(it) }
@@ -3148,24 +3706,27 @@ class MainActivity : AppCompatActivity() {
         // 👇 【已修改】换成了单线程排队执行
         heavyTaskExecutor.execute {
             try {
-                val path = uri.path ?: return@execute // 👈 【已修改】同步更改为 return@execute
-                val bitmap = android.graphics.BitmapFactory.decodeFile(path) ?: return@execute // 👈 【已修改】同步更改为 return@execute
+                val path = uri.path
+                val bitmap = if (path != null) android.graphics.BitmapFactory.decodeFile(path) else null
+                if (bitmap == null) {
+                    runOnUiThread {
+                        if (isDestroyed || isFinishing) return@runOnUiThread
+                        setIslandState("⚠️ 图片读取异常", "#FF4444")
+                        resetIslandDelayed()
+                        clearVisionCache(forceWipe = true)
+                    }
+                    return@execute
+                }
 
                 val sourceLangEn = AppConstants.LANG_MAP_EN[ptLangName] ?: "English"
                 val targetLangEn = AppConstants.LANG_MAP_EN[myLangName] ?: "Chinese"
 
-                // 🌟 更新了数据接收格式
-                aiEngine.translateImageWithGemini(bitmap, sourceLangEn, targetLangEn) { success, regions, errorMsg ->
-                    if (isDestroyed || isFinishing) return@translateImageWithGemini
-                    if (success) {
-                        setIslandState("✨ 破译完成", "#00FF00")
-                        resetIslandDelayed()
-                        showImageResultDialog(bitmap, regions) // 传递坐标数据组
-                    } else {
-                        setIslandState(errorMsg, "#FF4444")
-                        resetIslandDelayed(3000)
-                        clearVisionCache(forceWipe = true)
+                runOnUiThread {
+                    if (isDestroyed || isFinishing) {
+                        if (!bitmap.isRecycled) bitmap.recycle()
+                        return@runOnUiThread
                     }
+                    runArImageTranslation(bitmap, sourceLangEn, targetLangEn)
                 }
             } catch (e: Exception) {
                 runOnUiThread {
@@ -3175,7 +3736,289 @@ class MainActivity : AppCompatActivity() {
                     clearVisionCache(forceWipe = true)
                 }
             }
-        } // 👈 【已修改】去掉了结尾的 .start()
+        }
+    }
+
+    // 🌟 新增：发起 AR 坐标翻译（失败时保留图片现场并弹出兜底选择器）
+    private fun runArImageTranslation(bitmap: android.graphics.Bitmap, sourceLangEn: String, targetLangEn: String) {
+        setIslandState("👁️ 视觉AI正在破译...", "#00BCFF")
+
+        aiEngine.translateImageWithGemini(bitmap, sourceLangEn, targetLangEn) { success, regions, errorMsg ->
+            if (isDestroyed || isFinishing) {
+                if (!bitmap.isRecycled) bitmap.recycle()
+                return@translateImageWithGemini
+            }
+            if (success) {
+                setIslandState("✨ 破译完成", "#00FF00")
+                resetIslandDelayed()
+                showImageResultDialog(bitmap, regions)
+            } else {
+                // 🛡️ 核心修复：失败时不立刻清空缓存，弹窗交给用户决定重试、降级纯文本或放弃
+                setIslandState(errorMsg, "#FF4444")
+                resetIslandDelayed(3000)
+                showVisionFallbackDialog(bitmap, errorMsg, sourceLangEn, targetLangEn)
+            }
+        }
+    }
+
+    // 🌟 新增：视觉翻译异常兜底弹窗（彻底解决“报错后没下文、图也丢了”的痛点）
+    private fun showVisionFallbackDialog(
+        bitmap: android.graphics.Bitmap,
+        errorMsg: String,
+        sourceLangEn: String,
+        targetLangEn: String
+    ) {
+        if (isFinishing || isDestroyed) {
+            if (!bitmap.isRecycled) bitmap.recycle()
+            return
+        }
+
+        val context = this
+        var dialog: AlertDialog? = null
+
+        val layout = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(55, 45, 55, 45)
+            setBackgroundColor(Color.parseColor("#1A1A1B"))
+        }
+
+        val tvReason = TextView(context).apply {
+            text = "原因：$errorMsg\n\n您的裁剪图片已安全保留，您可以选择："
+            setTextColor(Color.parseColor("#CCCCCC"))
+            textSize = 14f
+            setLineSpacing(10f, 1.25f)
+            setPadding(0, 0, 0, 35)
+        }
+        layout.addView(tvReason)
+
+        fun createActionButton(label: String, strokeColor: String, bgColor: String, textColor: String): TextView {
+            return TextView(context).apply {
+                text = label
+                textSize = 15f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTextColor(Color.parseColor(textColor))
+                gravity = android.view.Gravity.CENTER
+                setPadding(20, 30, 20, 30)
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = 22
+                }
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor(bgColor))
+                    setStroke(3, Color.parseColor(strokeColor))
+                    cornerRadius = 25f
+                }
+            }
+        }
+
+        val btnRetry = createActionButton("🔄 原图重试 AR 坐标翻译", "#00BCFF", "#12202B", "#00BCFF")
+        val btnPlainFallback = createActionButton("📄 改用纯文本翻译 (无坐标兜底)", "#00E676", "#11241A", "#00E676")
+        val btnCancel = createActionButton("✖️ 放弃并清理缓存", "#555555", "#252526", "#AAAAAA").apply {
+            (layoutParams as LinearLayout.LayoutParams).bottomMargin = 0
+        }
+
+        btnRetry.setOnClickListener {
+            triggerVibration(30)
+            dialog?.dismiss()
+            runArImageTranslation(bitmap, sourceLangEn, targetLangEn)
+        }
+
+        btnPlainFallback.setOnClickListener {
+            triggerVibration(30)
+            dialog?.dismiss()
+            setIslandState("📄 正在提取并翻译文字...", "#00E676")
+
+            aiEngine.translateImagePlainTextWithGemini(bitmap, sourceLangEn, targetLangEn) { plainSuccess, resultText ->
+                if (isDestroyed || isFinishing) {
+                    if (!bitmap.isRecycled) bitmap.recycle()
+                    return@translateImagePlainTextWithGemini
+                }
+                if (plainSuccess) {
+                    setIslandState("✨ 纯文本破译完成", "#00FF00")
+                    resetIslandDelayed()
+                    showPlainTextVisionDialog(bitmap, resultText, sourceLangEn, targetLangEn)
+                } else {
+                    setIslandState(resultText, "#FF4444")
+                    resetIslandDelayed(3000)
+                    showVisionFallbackDialog(bitmap, resultText, sourceLangEn, targetLangEn)
+                }
+            }
+        }
+
+        btnCancel.setOnClickListener {
+            triggerVibration(20)
+            dialog?.dismiss()
+            if (!bitmap.isRecycled) bitmap.recycle()
+            clearVisionCache(forceWipe = true)
+            resetIsland()
+        }
+
+        layout.addView(btnRetry)
+        layout.addView(btnPlainFallback)
+        layout.addView(btnCancel)
+
+        dialog = AlertDialog.Builder(this)
+            .setCustomTitle(createCyberTitle("⚠️ AR 坐标识别受阻"))
+            .setView(layout)
+            .setCancelable(false)
+            .create()
+
+        dialog.show()
+    }
+
+    // 🌟 新增：纯文本视觉翻译兜底结果展示弹窗（支持朗读、复制、存入笔记）
+    private fun showPlainTextVisionDialog(
+        croppedBitmap: android.graphics.Bitmap,
+        translatedText: String,
+        sourceLangEn: String,
+        targetLangEn: String
+    ) {
+        val context = this
+        val layout = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(45, 35, 45, 35)
+            setBackgroundColor(Color.parseColor("#1A1A1B"))
+        }
+
+        val actionRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, 25)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+
+        fun createTopPill(label: String, strokeColor: String): TextView {
+            return TextView(context).apply {
+                text = label
+                textSize = 13f
+                maxLines = 1
+                gravity = android.view.Gravity.CENTER
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setPadding(0, 22, 0, 22)
+                setTextColor(Color.WHITE)
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#252526"))
+                    setStroke(2, Color.parseColor(strokeColor))
+                    cornerRadius = 50f
+                }
+            }
+        }
+
+        val btnSpeak = createTopPill("🔊 朗读", "#00BCFF").apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 12 }
+        }
+        val btnCopy = createTopPill("📋 复制全文", "#00E676").apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 12 }
+        }
+        val btnSave = createTopPill("📑 存入笔记", "#FFA500").apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        actionRow.addView(btnSpeak)
+        actionRow.addView(btnCopy)
+        actionRow.addView(btnSave)
+        layout.addView(actionRow)
+
+        val tvResult = TextView(context).apply {
+            text = translatedText
+            setTextColor(Color.WHITE)
+            textSize = 17f
+            setLineSpacing(12f, 1.3f)
+            setPadding(30, 30, 30, 30)
+            setTextIsSelectable(true)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#121212"))
+                setStroke(2, Color.parseColor("#333333"))
+                cornerRadius = 20f
+            }
+        }
+
+        val scroll = ScrollView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (resources.displayMetrics.heightPixels * 0.45).toInt()
+            )
+            addView(tvResult)
+        }
+        layout.addView(scroll)
+
+        btnSpeak.setOnClickListener {
+            triggerVibration(40)
+            if (edgeTts.isSpeaking) {
+                edgeTts.stop()
+                updateLiveTranslateMuteState()
+                btnSpeak.text = "🔊 朗读"
+            } else {
+                val voiceId = getSmartVoiceId(myVoiceName, myLangName)
+                if (voiceId.startsWith("hy-AM")) {
+                    Toast.makeText(context, "⚠️ 该语种暂不支持语音", Toast.LENGTH_SHORT).show()
+                } else {
+                    edgeTts.speak(translatedText, voiceId, false,
+                        onNodeSelected = { runOnUiThread { btnSpeak.text = "⏳ 连接中" } },
+                        onStart = {
+                            runOnUiThread {
+                                updateLiveTranslateMuteState()
+                                btnSpeak.text = "⏹️ 停止"
+                            }
+                        },
+                        onDone = {
+                            runOnUiThread {
+                                updateLiveTranslateMuteState()
+                                btnSpeak.text = "🔊 朗读"
+                            }
+                        }
+                    )
+                }
+            }
+        }
+
+        btnCopy.setOnClickListener {
+            triggerVibration(40)
+            copyToClipboard("图片译文", translatedText)
+            btnCopy.text = "✅ 已复制"
+            btnCopy.postDelayed({ btnCopy.text = "📋 复制全文" }, 800)
+        }
+
+        btnSave.setOnClickListener {
+            triggerVibration(40)
+            val rawTitle = translatedText.replace("\n", " ").take(12)
+            val title = if (translatedText.length > 12) "$rawTitle..." else rawTitle
+            val timeFormatter = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault())
+            val timeStr = timeFormatter.format(java.util.Date())
+
+            val array = getNotebookData()
+            val newObj = org.json.JSONObject().apply {
+                put("id", java.util.UUID.randomUUID().toString())
+                put("title", "📷 视觉提取: $title")
+                put("content", translatedText)
+                put("timestamp", timeStr)
+            }
+            val newArray = org.json.JSONArray()
+            newArray.put(newObj)
+            for (i in 0 until array.length()) newArray.put(array.getJSONObject(i))
+            saveNotebookDataAsync(newArray)
+
+            btnSave.text = "✅ 已存入"
+            btnSave.postDelayed({ btnSave.text = "📑 存入笔记" }, 800)
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setCustomTitle(createCyberTitle("📄 KANE 视觉纯文本翻译"))
+            .setView(layout)
+            .setNeutralButton("🔄 重试 AR 坐标") { _, _ ->
+                edgeTts.stop()
+                updateLiveTranslateMuteState()
+                runArImageTranslation(croppedBitmap, sourceLangEn, targetLangEn)
+            }
+            .setPositiveButton("完成") { _, _ ->
+                edgeTts.stop()
+                updateLiveTranslateMuteState()
+                if (!croppedBitmap.isRecycled) croppedBitmap.recycle()
+                clearVisionCache(forceWipe = true)
+            }
+            .setCancelable(false)
+            .create()
+
+        if (!isFinishing && !isDestroyed) dialog.show()
     }
 
     private fun showImageResultDialog(croppedBitmap: android.graphics.Bitmap?, regions: List<AiEngine.ImageRegion>) {
@@ -3543,7 +4386,7 @@ class MainActivity : AppCompatActivity() {
                 val newArray = org.json.JSONArray()
                 newArray.put(newObj)
                 for (i in 0 until array.length()) newArray.put(array.getJSONObject(i))
-                heavyTaskExecutor.execute { try { java.io.File(filesDir, "kane_notebook.json").writeText(newArray.toString(), Charsets.UTF_8) } catch (e: Exception) {} }
+                saveNotebookDataAsync(newArray)
 
                 val originalText = "存入笔记"
                 val originalBg = btnSaveNote.background
@@ -3581,6 +4424,11 @@ class MainActivity : AppCompatActivity() {
                 val right = offsetX + (region.xmax / 1000f) * trueImgWidth
                 val bottom = offsetY + (region.ymax / 1000f) * trueImgHeight
 
+                // 🌟 右边界防溢出保护：计算从当前文本框左边缘到图片最右侧的最大可用宽度
+                val availableMaxWidth = ((offsetX + trueImgWidth) - left).toInt()
+                    .coerceAtLeast((right - left).toInt())
+                    .coerceAtLeast(40)
+
                 val tvOverlay = StrokeTextView(context).apply {
                     // 🌟 核心破壁：宽度和高度全都释放为 WRAP_CONTENT！让文字自己决定需要多大空间！
                     layoutParams = FrameLayout.LayoutParams(
@@ -3591,9 +4439,9 @@ class MainActivity : AppCompatActivity() {
                         topMargin = top.toInt()
                     }
 
-                    // 🌟 物理兜底：将“最小宽度和高度”设定为原文框的尺寸。
-                    // 这样一来，文字短的时候它能完美遮住原文；文字长的时候，它就会像气球一样向右膨胀，绝不切断你的字！
-                    minimumWidth = (right - left).toInt().coerceAtLeast(10)
+                    // 🌟 物理兜底：限制最大宽度不超出图片右边缘（超长自动折行），同时保持最小宽度遮盖原文
+                    maxWidth = availableMaxWidth
+                    minimumWidth = (right - left).toInt().coerceIn(10, availableMaxWidth)
                     minimumHeight = (bottom - top).toInt().coerceAtLeast(10)
 
                     gravity = android.view.Gravity.CENTER
@@ -3610,12 +4458,23 @@ class MainActivity : AppCompatActivity() {
                             .setItems(options) { _, which ->
                                 when (which) {
                                     0 -> {
-                                        val voiceId = getSmartVoiceId(myVoiceName, myLangName)
+                                        val voiceId = if (isShowingTranslated) {
+                                            getSmartVoiceId(myVoiceName, myLangName)
+                                        } else {
+                                            getSmartVoiceId(ptVoiceName, ptLangName)
+                                        }
                                         // 🌟 听从全局开关：因为这不算“对方的话”，所以不强制拦截，直接传 false
                                         edgeTts.speak(currentText, voiceId, false,
                                             onNodeSelected = {},
-                                            onStart = { runOnUiThread { Toast.makeText(context, "🔊 播报中...", Toast.LENGTH_SHORT).show() } },
-                                            onDone = {}
+                                            onStart = {
+                                                runOnUiThread {
+                                                    updateLiveTranslateMuteState()
+                                                    Toast.makeText(context, "🔊 播报中...", Toast.LENGTH_SHORT).show()
+                                                }
+                                            },
+                                            onDone = {
+                                                runOnUiThread { updateLiveTranslateMuteState() }
+                                            }
                                         )
                                     }
                                     1 -> copyToClipboard("文本", currentText)
@@ -3645,6 +4504,11 @@ class MainActivity : AppCompatActivity() {
             .setView(layout)
             .setPositiveButton("完成") { _, _ ->
                 edgeTts.stop()
+                updateLiveTranslateMuteState()
+                imageView.setImageDrawable(null)
+                if (croppedBitmap != null && !croppedBitmap.isRecycled) {
+                    croppedBitmap.recycle()
+                }
                 clearVisionCache(forceWipe = true)
             }
             .setCancelable(false)
@@ -3896,50 +4760,246 @@ class MainActivity : AppCompatActivity() {
     }
     private fun showEditDialog(msg: ChatMessage) {
         val context = this
+        val isTop = msg.isTopSpeaker
+        val activeColor = if (isTop) "#00BCFF" else "#00E676"
+        val accentFill = if (isTop) "#12202B" else "#11241A"
+        val sourceLangName = if (isTop) ptLangName else myLangName
+        val asrLangCode = AppConstants.LANG_CODES[sourceLangName] ?: "en"
+        val density = context.resources.displayMetrics.density
+
+        var editDialog: AlertDialog? = null
+
         val layout = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(60, 40, 60, 40)
-            setBackgroundColor(Color.parseColor("#1A1A1B"))
+            setPadding(55, 45, 55, 45)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1A1A1B"))
+                cornerRadius = 40f
+                setStroke(4, Color.parseColor("#333333"))
+            }
         }
 
+        val tvTitle = TextView(context).apply {
+            text = "📝 编辑原文"
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setPadding(0, 0, 0, 25)
+        }
+        layout.addView(tvTitle)
+
         val hintText = TextView(context).apply {
-            text = "✏️ 识别有误？可直接修改原文："
-            setTextColor(Color.parseColor("#BBBBBB"))
-            textSize = 14f
-            setPadding(0, 0, 0, 20)
+            text = "✏️ 手动修改，或按住 🎙️ 重录【$sourceLangName】"
+            setTextColor(Color.parseColor(activeColor))
+            textSize = 13f
+            setPadding(0, 0, 0, 22)
+        }
+        layout.addView(hintText)
+
+        // 🌟 横向编辑区：左侧多行文本 + 右侧竖排 [🧹 清空 / 🎙️ 语音输入]
+        val inputRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            isBaselineAligned = false
+            clipChildren = false
+            clipToPadding = false
         }
 
         val etKeyword = EditText(context).apply {
             setText(msg.originalText)
+            setSelection(msg.originalText.length)
             setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#555555"))
+            hint = "修改或语音重录原文..."
             textSize = 16f
-            setPadding(30, 30, 30, 30)
+            setPadding(30, 28, 30, 28)
+            gravity = android.view.Gravity.TOP or android.view.Gravity.START
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#0F0F0F"))
-                setStroke(2, Color.parseColor("#00BCFF"))
-                cornerRadius = 15f
+                setStroke(3, Color.parseColor(activeColor))
+                cornerRadius = 20f
             }
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            minLines = 4
-            maxLines = 18
+            minLines = 5
+            maxLines = 12
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = 20
+            }
         }
 
-        layout.addView(hintText)
-        layout.addView(etKeyword)
-
-        val editDialog = AlertDialog.Builder(this)
-            .setCustomTitle(createCyberTitle("📝 编辑原文"))
-            .setView(layout)
-            .setPositiveButton("重新翻译") { _, _ ->
-                val newText = etKeyword.text.toString().trim()
-                if (newText.isNotEmpty() && newText != msg.originalText) {
-                    retranslateMessage(msg, newText)
-                } else if (newText == msg.originalText) {
-                    Toast.makeText(context, "未做任何修改", Toast.LENGTH_SHORT).show()
-                }
+        val btnContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = android.view.Gravity.CENTER_HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT).apply {
+                marginStart = (10 * density).toInt()
             }
-            .setNegativeButton("取消", null)
+        }
+
+        val smallBtnSize = (36 * density).toInt()
+        val micBtnSize = (44 * density).toInt()
+
+        val btnClearEdit = TextView(context).apply {
+            text = "🧹"
+            textSize = 16f
+            gravity = android.view.Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(smallBtnSize, smallBtnSize)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#1A1A1B"))
+                setStroke((1.5f * density).toInt(), Color.parseColor("#555555"))
+            }
+        }
+
+        val spacer = android.widget.Space(context).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+
+        val micBtn = TextView(context).apply {
+            text = "🎙️"
+            textSize = 20f
+            gravity = android.view.Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(micBtnSize, micBtnSize)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#252526"))
+                setStroke((2 * density).toInt(), Color.parseColor(activeColor))
+            }
+        }
+
+        btnClearEdit.setOnClickListener {
+            triggerVibration(20)
+            it.animate().scaleX(0.8f).scaleY(0.8f).setDuration(100).withEndAction {
+                it.animate().scaleX(1f).scaleY(1f).setDuration(100).start()
+            }.start()
+            etKeyword.setText("")
+            etKeyword.requestFocus()
+        }
+
+        // 🌟 复用 5 级 DSP 高质量采集管线 + 同传防冲突 + 极速防幽灵录音保护
+        attachDialogVoiceInput(
+            micBtn = micBtn,
+            density = density,
+            isDialogShowing = { editDialog?.isShowing == true },
+            getTargetEditText = { etKeyword },
+            getSourceLangName = { sourceLangName },
+            getActiveColorHex = { activeColor },
+            onTargetVisualError = { targetEt, errColor ->
+                targetEt.background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#0F0F0F"))
+                    setStroke(4, Color.parseColor(errColor))
+                    cornerRadius = 20f
+                }
+                targetEt.postDelayed({
+                    if (!isDestroyed && !isFinishing) {
+                        targetEt.background = GradientDrawable().apply {
+                            setColor(Color.parseColor("#0F0F0F"))
+                            setStroke(3, Color.parseColor(activeColor))
+                            cornerRadius = 20f
+                        }
+                    }
+                }, 1500)
+            }
+        )
+
+        btnContainer.addView(btnClearEdit)
+        btnContainer.addView(spacer)
+        btnContainer.addView(micBtn)
+        inputRow.addView(etKeyword)
+        inputRow.addView(btnContainer)
+        layout.addView(inputRow)
+
+        // 🌟 赛博黑统一风格底部操作栏（替代系统白底按钮栏）
+        val actionRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = 35
+            }
+        }
+
+        val btnCancel = TextView(context).apply {
+            text = "取消"
+            textSize = 15f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.parseColor("#CCCCCC"))
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, 28, 0, 28)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = 18
+            }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#252526"))
+                setStroke(2, Color.parseColor("#555555"))
+                cornerRadius = 25f
+            }
+        }
+
+        val btnRetranslate = TextView(context).apply {
+            text = "🚀 重新翻译"
+            textSize = 15f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.parseColor(activeColor))
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, 28, 0, 28)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(accentFill))
+                setStroke(3, Color.parseColor(activeColor))
+                cornerRadius = 25f
+            }
+        }
+
+        btnCancel.setOnClickListener {
+            triggerVibration(20)
+            editDialog?.dismiss()
+        }
+
+        btnRetranslate.setOnClickListener {
+            if (isDialogRecording) {
+                Toast.makeText(context, "⏳ 正在识别语音，请稍候...", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val newText = etKeyword.text.toString().trim()
+            if (newText.isEmpty()) {
+                triggerVibration(20)
+                Toast.makeText(context, "⚠️ 原文不能为空", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            triggerVibration(40)
+            try {
+                val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+                imm.hideSoftInputFromWindow(etKeyword.windowToken, 0)
+            } catch (e: Exception) {}
+            editDialog?.dismiss()
+
+            if (newText != msg.originalText) {
+                retranslateMessage(msg, newText)
+            } else {
+                Toast.makeText(context, "未做任何修改", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        actionRow.addView(btnCancel)
+        actionRow.addView(btnRetranslate)
+        layout.addView(actionRow)
+
+        val scrollWrapper = ScrollView(context).apply {
+            addView(layout)
+            isVerticalScrollBarEnabled = false
+        }
+
+        editDialog = AlertDialog.Builder(this)
+            .setView(scrollWrapper)
             .create()
+
+        editDialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        editDialog.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+
+        editDialog.setOnDismissListener {
+            isDialogRecording = false
+            if (isLiveTranslateEnabled && geminiLiveEngine != null && !isCurrentlyRecordingClassic && !edgeTts.isSpeaking) {
+                geminiLiveEngine?.restoreHardwareMic()
+            }
+        }
 
         if (!isFinishing && !isDestroyed) editDialog.show()
     }
@@ -3982,14 +5042,19 @@ class MainActivity : AppCompatActivity() {
                         onNodeSelected = { nodeName -> runOnUiThread { setIslandState("🎵 准备发音 [$nodeName]", "#00BCFF", animatePop = false) } },
                         onStart = {
                             setIslandState("🔊   修正播报中   ⏹️ ", "#00FF00", isTop = false)
+                            updateLiveTranslateMuteState()
                             tvDynamicIsland.isClickable = true
                             tvDynamicIsland.setOnClickListener {
                                 triggerVibration(50)
                                 edgeTts.stop()
+                                updateLiveTranslateMuteState()
                                 resetIsland()
                             }
                         },
-                        onDone = { resetIsland() }
+                        onDone = {
+                            updateLiveTranslateMuteState()
+                            resetIsland()
+                        }
                     )
                 }
             } else {
@@ -4001,22 +5066,59 @@ class MainActivity : AppCompatActivity() {
     // ==========================================
     // 🧠 核心外脑数据与子弹窗处理器
     // ==========================================
-    private fun getNotebookData(): org.json.JSONArray {
-        val file = java.io.File(filesDir, "kane_notebook.json")
-        if (file.exists()) {
-            return try {
-                org.json.JSONArray(file.readText(Charsets.UTF_8))
-            } catch (e: Exception) { org.json.JSONArray() }
-        } else {
-            // 🌟 无缝迁移机制：如果是老版本，把旧的 SP 数据搬运到无限容量的文件里
-            val oldData = sharedPrefs.getString("kane_notebook_data", "[]") ?: "[]"
-            if (oldData != "[]") {
-                try {
-                    file.writeText(oldData, Charsets.UTF_8)
-                    sharedPrefs.edit().remove("kane_notebook_data").apply() // 卸下炸弹，释放内存
-                } catch (e: Exception) {}
+    // 🌟 新增：原子写入笔记本文件（先写 .tmp 再重命名，杜绝断电或读写撞车损坏 JSON）
+    private fun writeNotebookAtomically(jsonStr: String) {
+        synchronized(notebookLock) {
+            try {
+                val targetFile = java.io.File(filesDir, "kane_notebook.json")
+                val tmpFile = java.io.File(filesDir, "kane_notebook.json.tmp")
+                tmpFile.writeText(jsonStr, Charsets.UTF_8)
+                if (!tmpFile.renameTo(targetFile)) {
+                    targetFile.writeText(jsonStr, Charsets.UTF_8)
+                    tmpFile.delete()
+                }
+            } catch (e: Exception) {}
+        }
+    }
+
+    // 🌟 新增：先同步更新内存缓存，再异步原子落盘，彻底消灭并发冲突
+    private fun saveNotebookDataAsync(newArray: org.json.JSONArray, onSaved: (() -> Unit)? = null) {
+        val jsonStr = newArray.toString()
+        synchronized(notebookLock) {
+            cachedNotebookJson = jsonStr
+        }
+        heavyTaskExecutor.execute {
+            writeNotebookAtomically(jsonStr)
+            if (onSaved != null) {
+                runOnUiThread {
+                    if (!isDestroyed && !isFinishing) onSaved()
+                }
             }
-            return try { org.json.JSONArray(oldData) } catch (e: Exception) { org.json.JSONArray() }
+        }
+    }
+
+    private fun getNotebookData(): org.json.JSONArray {
+        synchronized(notebookLock) {
+            cachedNotebookJson?.let {
+                return try { org.json.JSONArray(it) } catch (e: Exception) { org.json.JSONArray() }
+            }
+            val file = java.io.File(filesDir, "kane_notebook.json")
+            if (file.exists()) {
+                val raw = try { file.readText(Charsets.UTF_8) } catch (e: Exception) { "[]" }
+                cachedNotebookJson = raw
+                return try { org.json.JSONArray(raw) } catch (e: Exception) { org.json.JSONArray() }
+            } else {
+                // 🌟 无缝迁移机制：如果是老版本，把旧的 SP 数据搬运到无限容量的文件里
+                val oldData = sharedPrefs.getString("kane_notebook_data", "[]") ?: "[]"
+                if (oldData != "[]") {
+                    try {
+                        writeNotebookAtomically(oldData)
+                        sharedPrefs.edit().remove("kane_notebook_data").apply() // 卸下炸弹，释放内存
+                    } catch (e: Exception) {}
+                }
+                cachedNotebookJson = oldData
+                return try { org.json.JSONArray(oldData) } catch (e: Exception) { org.json.JSONArray() }
+            }
         }
     }
     private fun exportNotebook() {
@@ -4305,10 +5407,11 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                // 数据落盘 (apply() 虽然是异步的，但序列化 toString() 很耗时，正好在子线程执行)
-                heavyTaskExecutor.execute { try { java.io.File(filesDir, "kane_notebook.json").writeText(newArray.toString(), Charsets.UTF_8) } catch (e: Exception) {} }
+                val finalJson = newArray.toString()
+                synchronized(notebookLock) { cachedNotebookJson = finalJson }
+                writeNotebookAtomically(finalJson)
 
-                // 运算完成，切回主线程播放动画和刷新 UI
+                // 运算与落盘全部完成后，切回主线程播放动画和刷新 UI
                 runOnUiThread {
                     if (isDestroyed || isFinishing) return@runOnUiThread
                     triggerVibration(50)
@@ -4324,7 +5427,7 @@ class MainActivity : AppCompatActivity() {
         } // 👈 【已修改】因为用了 execute，去掉了结尾的 .start()
     }
 
-    private fun showNotebookSubDialog(onItemClicked: (String) -> Unit) {
+    private fun showNotebookSubDialog(onItemClicked: (String, String) -> Unit) {
         activeNotebookCallback = onItemClicked
         var dialog: androidx.appcompat.app.AlertDialog? = null
         var refreshList: () -> Unit = {}
@@ -4357,6 +5460,28 @@ class MainActivity : AppCompatActivity() {
         }
 
         val spacer = android.widget.Space(context).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) }
+
+        // 🌟 新增：右上角常驻直达“＋ 新建笔记”小圆钮
+        val newBtnSize = (32 * density).toInt()
+        val btnQuickNew = TextView(context).apply {
+            text = "＋"
+            setTextColor(Color.parseColor("#00E676"))
+            textSize = 18f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            gravity = android.view.Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(newBtnSize, newBtnSize).apply {
+                marginEnd = (6 * density).toInt()
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#252526"))
+                setStroke((1.5f * density).toInt(), Color.parseColor("#00E676"))
+            }
+            setOnClickListener {
+                triggerVibration(30)
+                showEditNotebookDialog("", "", "") { refreshList() }
+            }
+        }
 
         val btnMore = TextView(context).apply {
             text = "⋮"
@@ -4392,6 +5517,7 @@ class MainActivity : AppCompatActivity() {
 
         titleRow.addView(tvTitle)
         titleRow.addView(spacer)
+        titleRow.addView(btnQuickNew)
         titleRow.addView(btnMore)
         layout.addView(titleRow)
 
@@ -4405,7 +5531,7 @@ class MainActivity : AppCompatActivity() {
         layout.addView(rvList)
 
         val tvEmpty = TextView(context).apply {
-            text = "📭 笔记本空空如也\n点击右上角 ⋮ 建立或导入笔记吧"
+            text = "📭 笔记本空空如也\n点击右上角 ＋ 新建，或点击 ⋮ 导入笔记吧"
             setTextColor(Color.parseColor("#555555"))
             textSize = 14f
             gravity = android.view.Gravity.CENTER
@@ -4437,7 +5563,7 @@ class MainActivity : AppCompatActivity() {
             for (item in notebookItems) {
                 newArray.put(item)
             }
-            heavyTaskExecutor.execute { try { java.io.File(filesDir, "kane_notebook.json").writeText(newArray.toString(), Charsets.UTF_8) } catch (e: Exception) {} }
+            saveNotebookDataAsync(newArray)
         }
 
         class NotebookAdapter : androidx.recyclerview.widget.RecyclerView.Adapter<NotebookAdapter.ViewHolder>() {
@@ -4565,21 +5691,25 @@ class MainActivity : AppCompatActivity() {
                     triggerVibration(30)
                     dialog?.dismiss()
                     if (currentTextInputDialog?.isShowing == true) {
-                        onItemClicked(content)
+                        onItemClicked(id, content)
                     } else {
-                        showTextInputDialog(content)
+                        showTextInputDialog(content, id)
                     }
                 }
 
                 holder.btnItemMore.setOnClickListener {
                     triggerVibration(30)
-                    val options = arrayOf("📋 复制内容", "✏️ 编辑笔记", "❌ 删除条目")
+                    val options = arrayOf("📋 复制内容", "✏️ 编辑内容", "🏷️ 修改标题", "❌ 删除条目")
                     androidx.appcompat.app.AlertDialog.Builder(context)
                         .setItems(options) { _, which ->
                             when (which) {
                                 0 -> copyToClipboard("笔记", content)
-                                1 -> showEditNotebookDialog(id, title, content) { refreshList() }
-                                2 -> {
+                                1 -> {
+                                    dialog?.dismiss()
+                                    showTextInputDialog(content, id)
+                                }
+                                2 -> showEditNotebookDialog(id, title, content) { refreshList() }
+                                3 -> {
                                     triggerVibration(30)
                                     deleteNotebookEntry(id) { refreshList() } // 🌟 将刷新放进回调里
                                 }
@@ -4590,7 +5720,7 @@ class MainActivity : AppCompatActivity() {
                 holder.btnEdit.setOnClickListener {
                     triggerVibration(30)
                     dialog?.dismiss()
-                    showTextInputDialog(content)
+                    showTextInputDialog(content, id)
                 }
 
                 holder.btnSend.setOnClickListener {
@@ -4696,129 +5826,390 @@ class MainActivity : AppCompatActivity() {
             val item = array.getJSONObject(i)
             if (item.optString("id") != targetId) newArray.put(item)
         }
-        heavyTaskExecutor.execute {
-            try { java.io.File(filesDir, "kane_notebook.json").writeText(newArray.toString(), Charsets.UTF_8) } catch (e: Exception) {}
-            runOnUiThread { onDeleted() } // 🌟 等删完写进硬盘再回调
-        }
+        saveNotebookDataAsync(newArray) { onDeleted() }
     }
 
     private fun showEditNotebookDialog(targetId: String, oldTitle: String, oldContent: String, onUpdated: () -> Unit) {
         val context = this
+        val density = context.resources.displayMetrics.density
+        var editNoteDialog: AlertDialog? = null
+        var useOpponentLang = false // 默认使用我方语种录音，点击右上角胶囊可秒切对方语种
+
         val layout = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(60, 40, 60, 40)
-            setBackgroundColor(Color.parseColor("#1A1A1B"))
+            setPadding((18 * density).toInt(), (16 * density).toInt(), (18 * density).toInt(), (16 * density).toInt())
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1A1A1B"))
+                cornerRadius = 40f
+                setStroke(4, Color.parseColor("#333333"))
+            }
         }
 
-        // --- 📌 标题输入区 ---
+        // 🌟 顶部标题行：左侧大标题 + 右侧可点击语音语种切换胶囊
+        val headerRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, (14 * density).toInt())
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+
+        val tvDialogTitle = TextView(context).apply {
+            text = if (targetId.isEmpty()) "➕ 建立新笔记" else "✏️ 编辑与整理笔记"
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val btnLangSwitch = TextView(context).apply {
+            textSize = 12f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setPadding((12 * density).toInt(), (6 * density).toInt(), (12 * density).toInt(), (6 * density).toInt())
+            gravity = android.view.Gravity.CENTER
+        }
+
+        headerRow.addView(tvDialogTitle)
+        headerRow.addView(btnLangSwitch)
+        layout.addView(headerRow)
+
+        // --- 📌 标题输入区（非必填，留空自动从正文截取）---
         val tvTitleLabel = TextView(context).apply {
             text = "📌 笔记名称："
             setTextColor(Color.parseColor("#BBBBBB"))
             textSize = 13f
-            setPadding(0, 0, 0, 15)
+            setPadding(0, 0, 0, (6 * density).toInt())
         }
         layout.addView(tvTitleLabel)
 
         val etNewTitle = EditText(context).apply {
             setText(oldTitle)
+            hint = "留空则自动截取正文前几个字..."
+            setHintTextColor(Color.parseColor("#555555"))
             setTextColor(Color.WHITE)
             textSize = 15f
-            setPadding(30, 30, 30, 30)
+            setSingleLine(true)
+            setPadding(28, 24, 28, 24)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#0F0F0F"))
-                setStroke(2, Color.parseColor("#00BCFF")) // 蓝边框
+                setStroke(2, Color.parseColor("#00BCFF"))
                 cornerRadius = 15f
             }
             setSelection(text.length)
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = 40
+                bottomMargin = (14 * density).toInt()
             }
         }
         layout.addView(etNewTitle)
 
-        // --- 📝 内容输入区 ---
+        // --- 📝 内容输入区（左侧多行编辑 + 右侧 [🧹 清空 / 🎙️ 5级DSP语音输入]）---
         val tvContentLabel = TextView(context).apply {
             text = "📝 笔记内容："
             setTextColor(Color.parseColor("#BBBBBB"))
             textSize = 13f
-            setPadding(0, 0, 0, 15)
+            setPadding(0, 0, 0, (6 * density).toInt())
         }
         layout.addView(tvContentLabel)
 
+        val contentRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            isBaselineAligned = false
+            clipChildren = false
+            clipToPadding = false
+        }
+
         val etNewContent = EditText(context).apply {
             setText(oldContent)
+            hint = "输入或按住右侧 🎙️ 语音录入笔记内容..."
+            setHintTextColor(Color.parseColor("#555555"))
             setTextColor(Color.WHITE)
             textSize = 15f
-            setPadding(30, 30, 30, 30)
+            setPadding(28, 24, 28, 24)
             gravity = android.view.Gravity.TOP or android.view.Gravity.START
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            minLines = 4
+            minLines = 5
             maxLines = 10
+            isVerticalScrollBarEnabled = true
+            scrollBarStyle = View.SCROLLBARS_INSIDE_INSET
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#0F0F0F"))
-                setStroke(2, Color.parseColor("#00E676")) // 绿边框，区分视觉层次
+                setStroke(2, Color.parseColor("#00E676"))
                 cornerRadius = 15f
             }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = (6 * density).toInt()
+            }
         }
-        layout.addView(etNewContent)
 
-        // 根据 targetId 决定大标题文案
-        val dialogTitle = if (targetId.isEmpty()) "➕ 建立新笔记" else "✏️ 编辑与整理笔记"
-
-        androidx.appcompat.app.AlertDialog.Builder(this)
-            .setCustomTitle(createCyberTitle(dialogTitle))
-            .setView(layout)
-            .setPositiveButton("保存更改") { _, _ ->
-                val newTitle = etNewTitle.text.toString().trim()
-                val newContent = etNewContent.text.toString().trim()
-
-                if (newTitle.isNotEmpty() && newContent.isNotEmpty()) {
-                    val array = getNotebookData()
-
-                    if (targetId.isEmpty()) {
-                        // 🌟 新建模式：自动获取当前最新时间，并置顶插入原数据中
-                        val timeFormatter = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault())
-                        val timeStr = timeFormatter.format(java.util.Date())
-                        val newObj = org.json.JSONObject().apply {
-                            put("id", java.util.UUID.randomUUID().toString())
-                            put("title", newTitle)
-                            put("content", newContent)
-                            put("timestamp", timeStr)
-                        }
-                        val newArray = org.json.JSONArray()
-                        newArray.put(newObj) // 新创建的文件置顶
-                        for (i in 0 until array.length()) {
-                            newArray.put(array.getJSONObject(i))
-                        }
-
-                        // 🌟 核心修复：等子线程文件真正写完落盘后，再切回主线程刷新 UI 列表
-                        heavyTaskExecutor.execute {
-                            try { java.io.File(filesDir, "kane_notebook.json").writeText(newArray.toString(), Charsets.UTF_8) } catch (e: Exception) {}
-                            runOnUiThread { onUpdated() }
-                        }
-                    } else {
-                        // ✏️ 编辑模式：正常比对并保存
-                        for (i in 0 until array.length()) {
-                            val item = array.getJSONObject(i)
-                            if (item.optString("id") == targetId) {
-                                item.put("title", newTitle)
-                                item.put("content", newContent)
-                                break
-                            }
-                        }
-
-                        // 🌟 核心修复：等子线程文件真正写完落盘后，再切回主线程刷新 UI 列表
-                        heavyTaskExecutor.execute {
-                            try { java.io.File(filesDir, "kane_notebook.json").writeText(array.toString(), Charsets.UTF_8) } catch (e: Exception) {}
-                            runOnUiThread { onUpdated() }
-                        }
-                    }
-                } else {
-                    Toast.makeText(context, "⚠️ 名称和内容均不能为空", Toast.LENGTH_SHORT).show()
+        // 框内文字较长时允许独立上下滚动，不被外层弹窗抢走手势
+        etNewContent.setOnTouchListener { v, event ->
+            if (etNewContent.hasFocus() && (etNewContent.canScrollVertically(1) || etNewContent.canScrollVertically(-1))) {
+                v.parent.requestDisallowInterceptTouchEvent(true)
+                if (event.action == MotionEvent.ACTION_UP || event.action == MotionEvent.ACTION_CANCEL) {
+                    v.parent.requestDisallowInterceptTouchEvent(false)
                 }
             }
-            .setNegativeButton("取消", null)
-            .show()
+            false
+        }
+
+        val btnContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = android.view.Gravity.CENTER_HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT).apply {
+                marginStart = (8 * density).toInt()
+            }
+        }
+
+        val smallBtnSize = (36 * density).toInt()
+        val micBtnSize = (44 * density).toInt()
+
+        val btnClearField = TextView(context).apply {
+            text = "🧹"
+            textSize = 16f
+            gravity = android.view.Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(smallBtnSize, smallBtnSize)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#1A1A1B"))
+                setStroke((1.5f * density).toInt(), Color.parseColor("#555555"))
+            }
+        }
+
+        val spacer = android.widget.Space(context).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+
+        val micBtn = TextView(context).apply {
+            text = "🎙️"
+            textSize = 20f
+            gravity = android.view.Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(micBtnSize, micBtnSize)
+        }
+
+        fun updateLangBadgeUi() {
+            val langName = if (useOpponentLang) ptLangName else myLangName
+            val colorHex = if (useOpponentLang) "#00BCFF" else "#00E676"
+            btnLangSwitch.text = "🎙️ $langName ⇄"
+            btnLangSwitch.setTextColor(Color.parseColor(colorHex))
+            btnLangSwitch.background = GradientDrawable().apply {
+                setColor(Color.parseColor("#252526"))
+                setStroke(2, Color.parseColor(colorHex))
+                cornerRadius = 50f
+            }
+            if (!isDialogRecording) {
+                micBtn.background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor("#252526"))
+                    setStroke((2 * density).toInt(), Color.parseColor(colorHex))
+                }
+            }
+        }
+        updateLangBadgeUi()
+
+        btnLangSwitch.setOnClickListener {
+            if (isDialogRecording) return@setOnClickListener
+            triggerVibration(25)
+            useOpponentLang = !useOpponentLang
+            updateLangBadgeUi()
+        }
+
+        // 🧹 智能清空：若标题框有焦点则清空标题，否则清空正文
+        btnClearField.setOnClickListener {
+            triggerVibration(20)
+            it.animate().scaleX(0.8f).scaleY(0.8f).setDuration(100).withEndAction {
+                it.animate().scaleX(1f).scaleY(1f).setDuration(100).start()
+            }.start()
+            if (etNewTitle.hasFocus()) {
+                etNewTitle.setText("")
+            } else {
+                etNewContent.setText("")
+                etNewContent.requestFocus()
+            }
+        }
+
+        // 🌟 复用 5 级 DSP 高质量采集管线 + 光标/选区智能插入（标题框或正文框）
+        attachDialogVoiceInput(
+            micBtn = micBtn,
+            density = density,
+            isDialogShowing = { editNoteDialog?.isShowing == true },
+            getTargetEditText = { if (etNewTitle.hasFocus()) etNewTitle else etNewContent },
+            getSourceLangName = { if (useOpponentLang) ptLangName else myLangName },
+            getActiveColorHex = { if (useOpponentLang) "#00BCFF" else "#00E676" },
+            onRestoreNormalUi = { updateLangBadgeUi() },
+            onTargetVisualError = { targetEt, errColor ->
+                targetEt.background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#0F0F0F"))
+                    setStroke(4, Color.parseColor(errColor))
+                    cornerRadius = 15f
+                }
+                targetEt.postDelayed({
+                    if (!isDestroyed && !isFinishing) {
+                        val normalStroke = if (targetEt == etNewTitle) "#00BCFF" else "#00E676"
+                        targetEt.background = GradientDrawable().apply {
+                            setColor(Color.parseColor("#0F0F0F"))
+                            setStroke(2, Color.parseColor(normalStroke))
+                            cornerRadius = 15f
+                        }
+                    }
+                }, 1500)
+            }
+        )
+
+        btnContainer.addView(btnClearField)
+        btnContainer.addView(spacer)
+        btnContainer.addView(micBtn)
+        contentRow.addView(etNewContent)
+        contentRow.addView(btnContainer)
+        layout.addView(contentRow)
+
+        // 🌟 赛博黑统一风格底部操作栏
+        val actionRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (16 * density).toInt()
+            }
+        }
+
+        val btnCancel = TextView(context).apply {
+            text = "取消"
+            textSize = 15f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.parseColor("#CCCCCC"))
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, 28, 0, 28)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = 18
+            }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#252526"))
+                setStroke(2, Color.parseColor("#555555"))
+                cornerRadius = 25f
+            }
+        }
+
+        val btnSaveNote = TextView(context).apply {
+            text = if (targetId.isEmpty()) "💾 保存笔记" else "💾 保存更改"
+            textSize = 15f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.parseColor("#00E676"))
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, 28, 0, 28)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#11241A"))
+                setStroke(3, Color.parseColor("#00E676"))
+                cornerRadius = 25f
+            }
+        }
+
+        btnCancel.setOnClickListener {
+            triggerVibration(20)
+            editNoteDialog?.dismiss()
+        }
+
+        btnSaveNote.setOnClickListener {
+            if (isDialogRecording) {
+                Toast.makeText(context, "⏳ 正在识别语音，请稍候...", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+
+            val newContent = etNewContent.text.toString().trim()
+            if (newContent.isEmpty()) {
+                triggerVibration(20)
+                Toast.makeText(context, "⚠️ 笔记内容不能为空", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+
+            // 🌟 标题非必填：若用户留空，自动截取正文第一行前 12 个字生成标题
+            val manualTitle = etNewTitle.text.toString().trim()
+            val finalTitle = if (manualTitle.isNotEmpty()) {
+                manualTitle
+            } else {
+                val rawTitle = newContent.replace("\n", " ").take(12)
+                if (newContent.length > 12) "$rawTitle..." else rawTitle
+            }
+
+            triggerVibration(40)
+            try {
+                val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+                imm.hideSoftInputFromWindow(etNewContent.windowToken, 0)
+            } catch (e: Exception) {}
+            editNoteDialog?.dismiss()
+
+            val array = getNotebookData()
+            val timeFormatter = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault())
+            val timeStr = timeFormatter.format(java.util.Date())
+
+            if (targetId.isEmpty()) {
+                val newObj = org.json.JSONObject().apply {
+                    put("id", java.util.UUID.randomUUID().toString())
+                    put("title", finalTitle)
+                    put("content", newContent)
+                    put("timestamp", timeStr)
+                }
+                val newArray = org.json.JSONArray()
+                newArray.put(newObj) // 新建置顶
+                for (i in 0 until array.length()) {
+                    newArray.put(array.getJSONObject(i))
+                }
+                saveNotebookDataAsync(newArray) { onUpdated() }
+            } else {
+                var found = false
+                for (i in 0 until array.length()) {
+                    val item = array.optJSONObject(i) ?: continue
+                    if (item.optString("id") == targetId) {
+                        item.put("title", finalTitle)
+                        item.put("content", newContent)
+                        item.put("timestamp", timeStr) // 编辑后同步更新时间，便于智能合并识别最新版
+                        found = true
+                        break
+                    }
+                }
+                if (!found) {
+                    val newObj = org.json.JSONObject().apply {
+                        put("id", targetId)
+                        put("title", finalTitle)
+                        put("content", newContent)
+                        put("timestamp", timeStr)
+                    }
+                    val newArray = org.json.JSONArray()
+                    newArray.put(newObj)
+                    for (i in 0 until array.length()) newArray.put(array.getJSONObject(i))
+                    saveNotebookDataAsync(newArray) { onUpdated() }
+                } else {
+                    saveNotebookDataAsync(array) { onUpdated() }
+                }
+            }
+        }
+
+        actionRow.addView(btnCancel)
+        actionRow.addView(btnSaveNote)
+        layout.addView(actionRow)
+
+        val scrollWrapper = ScrollView(context).apply {
+            addView(layout)
+            isVerticalScrollBarEnabled = false
+        }
+
+        editNoteDialog = AlertDialog.Builder(this)
+            .setView(scrollWrapper)
+            .create()
+
+        editNoteDialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        editNoteDialog.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+
+        editNoteDialog.setOnDismissListener {
+            isDialogRecording = false
+            if (isLiveTranslateEnabled && geminiLiveEngine != null && !isCurrentlyRecordingClassic && !edgeTts.isSpeaking) {
+                geminiLiveEngine?.restoreHardwareMic()
+            }
+        }
+
+        if (!isFinishing && !isDestroyed) {
+            editNoteDialog.show()
+            val dialogWidth = (resources.displayMetrics.widthPixels * 0.92).toInt()
+            editNoteDialog.window?.setLayout(dialogWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
     }
     // ==========================================
     // 🧠 塞尔维亚语 (拉丁) 专属发音拦截路由 (已修正)
@@ -5022,13 +6413,10 @@ class MainActivity : AppCompatActivity() {
             .setTitle("⚠️ 警告")
             .setMessage("确定要清空当前的快捷笔记本吗？此操作将抹除所有记录且无法撤销！")
             .setPositiveButton("确定清空") { _, _ ->
-                heavyTaskExecutor.execute {
-                    try { java.io.File(filesDir, "kane_notebook.json").writeText("[]", Charsets.UTF_8) } catch (e: Exception) {}
-                    runOnUiThread {
-                        triggerVibration(60)
-                        Toast.makeText(this@MainActivity, "🧹 笔记本已全部清空", Toast.LENGTH_SHORT).show()
-                        onCleared() // 🌟 等文件真正被抹除后，再清空列表 UI
-                    }
+                saveNotebookDataAsync(org.json.JSONArray()) {
+                    triggerVibration(60)
+                    Toast.makeText(this@MainActivity, "🧹 笔记本已全部清空", Toast.LENGTH_SHORT).show()
+                    onCleared() // 🌟 等文件真正被抹除后，再清空列表 UI
                 }
             }
             .setNegativeButton("取消", null)
