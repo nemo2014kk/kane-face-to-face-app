@@ -121,6 +121,7 @@ class MainActivity : AppCompatActivity() {
     private var isTtsEnabled = true
 
     private val resetIslandRunnable = Runnable { resetIsland() }
+    private var micGlowAnimator: android.animation.ObjectAnimator? = null
 
     // 🌟 航天级防断片：将相机图片 URI 存入系统记忆体，防止 Activity 被杀导致失忆
     override fun onSaveInstanceState(outState: Bundle) {
@@ -1119,6 +1120,9 @@ class MainActivity : AppCompatActivity() {
     // ==========================================
     override fun onResume() {
         super.onResume()
+        micGlowAnimator?.let {
+            if (!it.isStarted) it.start() else if (it.isPaused) it.resume()
+        }
 
         // 确保各种引擎和控件已经初始化，防止极小概率的冷启动空指针
         if (::edgeTts.isInitialized && ::seekbarTtsVolume.isInitialized) {
@@ -3356,6 +3360,44 @@ class MainActivity : AppCompatActivity() {
             setStroke(6, Color.parseColor("#00E676"))
         }
         btnBottomMic.setTextColor(Color.parseColor("#00E676"))
+
+        val density = resources.displayMetrics.density
+        val viewBottomMicGlow = findViewById<View>(R.id.view_bottom_mic_glow)
+
+        val greenAura = GradientDrawable().apply {
+            gradientType = GradientDrawable.RADIAL_GRADIENT
+            gradientRadius = 35f * density
+            colors = intArrayOf(
+                Color.parseColor("#E600E676"),
+                Color.parseColor("#7700E676"),
+                Color.TRANSPARENT
+            )
+        }
+
+        // 🌟 白色高光圈：内缘垫在 48dp 绿圈底下，最亮时从边缘透出 ~2dp 柔和白高光，绝不脱节
+        val whiteHighlightRing = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.TRANSPARENT)
+            setStroke((2.5f * density).toInt().coerceAtLeast(2), Color.parseColor("#BBFFFFFF"))
+        }
+
+        val insetPx = (10.5f * density).toInt()
+        viewBottomMicGlow.background = android.graphics.drawable.LayerDrawable(arrayOf(greenAura, whiteHighlightRing)).apply {
+            setLayerInset(1, insetPx, insetPx, insetPx, insetPx)
+        }
+
+        micGlowAnimator?.cancel()
+        micGlowAnimator = android.animation.ObjectAnimator.ofPropertyValuesHolder(
+            viewBottomMicGlow,
+            android.animation.PropertyValuesHolder.ofFloat(View.ALPHA, 0.42f, 0.98f),   // 抬高最暗底限，波谷不熄灯
+            android.animation.PropertyValuesHolder.ofFloat(View.SCALE_X, 0.98f, 1.06f), // 缩回幅度减小，高光不长时间藏底
+            android.animation.PropertyValuesHolder.ofFloat(View.SCALE_Y, 0.98f, 1.06f)
+        ).apply {
+            duration = 1800L // 1.7秒暗→亮，衔接更连贯不拖沓
+            repeatCount = android.animation.ValueAnimator.INFINITE
+            repeatMode = android.animation.ValueAnimator.REVERSE
+            interpolator = android.view.animation.AccelerateDecelerateInterpolator()
+        }
     }
 
     private var lastIslandText = "" // 🌟 新增：记忆灵动岛的上一条文本
@@ -3608,7 +3650,14 @@ class MainActivity : AppCompatActivity() {
             resetIsland()
         }
     }
+    override fun onPause() {
+        micGlowAnimator?.pause()
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        micGlowAnimator?.cancel()
+        micGlowAnimator = null
         edgeTts.stop()
         try {
             fallbackTts.stop()
@@ -4021,6 +4070,287 @@ class MainActivity : AppCompatActivity() {
         if (!isFinishing && !isDestroyed) dialog.show()
     }
 
+    // 🌟 新增：AR 图像翻译的“纯文本阅读”子弹窗（支持译文/原文/对照切换、朗读、复制与字号缩放，关闭后无损回到原图）
+    private fun showArTextReaderDialog(regions: List<AiEngine.ImageRegion>, initialShowingTranslated: Boolean) {
+        if (isFinishing || isDestroyed || regions.isEmpty()) return
+
+        val context = this
+        var readerMode = if (initialShowingTranslated) 0 else 1 // 0: 译文, 1: 原文, 2: 双语对照
+        var readerFontSize = 17f
+
+        val layout = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(45, 35, 45, 25)
+            setBackgroundColor(Color.parseColor("#1A1A1B"))
+        }
+
+        // 第一排：🌐 译文 / 📄 原文 / 🔀 对照 三态切换
+        val tabRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, 18)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+
+        fun createTabPill(label: String, marginEndPx: Int): TextView {
+            return TextView(context).apply {
+                text = label
+                textSize = 13f
+                maxLines = 1
+                gravity = android.view.Gravity.CENTER
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setPadding(0, 22, 0, 22)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = marginEndPx
+                }
+            }
+        }
+
+        val tabTrans = createTabPill("🌐 译文", 10)
+        val tabOrig = createTabPill("📄 原文", 10)
+        val tabBilingual = createTabPill("🔀 对照", 0)
+        tabRow.addView(tabTrans)
+        tabRow.addView(tabOrig)
+        tabRow.addView(tabBilingual)
+        layout.addView(tabRow)
+
+        // 第二排：🔊 朗读 / 📋 复制 / A- / A+
+        val toolRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, 22)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+
+        fun createToolBtn(label: String, strokeColor: String, weightVal: Float, marginEndPx: Int): TextView {
+            return TextView(context).apply {
+                text = label
+                textSize = 13f
+                maxLines = 1
+                gravity = android.view.Gravity.CENTER
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                setPadding(0, 18, 0, 18)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, weightVal).apply {
+                    marginEnd = marginEndPx
+                }
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#252526"))
+                    setStroke(2, Color.parseColor(strokeColor))
+                    cornerRadius = 50f
+                }
+            }
+        }
+
+        val btnSpeak = createToolBtn("🔊 朗读", "#00BCFF", 1.2f, 10)
+        val btnCopy = createToolBtn("📋 复制", "#00E676", 1.2f, 10)
+        val btnFontMinus = createToolBtn("A-", "#555555", 0.8f, 10)
+        val btnFontPlus = createToolBtn("A+", "#555555", 0.8f, 0)
+        toolRow.addView(btnSpeak)
+        toolRow.addView(btnCopy)
+        toolRow.addView(btnFontMinus)
+        toolRow.addView(btnFontPlus)
+        layout.addView(toolRow)
+
+        val tvReader = TextView(context).apply {
+            setTextColor(Color.WHITE)
+            textSize = readerFontSize
+            setLineSpacing(12f, 1.35f)
+            setPadding(30, 30, 30, 30)
+            setTextIsSelectable(true)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#121212"))
+                setStroke(2, Color.parseColor("#333333"))
+                cornerRadius = 20f
+            }
+        }
+
+        val scroll = ScrollView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (resources.displayMetrics.heightPixels * 0.46).toInt()
+            )
+            addView(tvReader)
+        }
+        layout.addView(scroll)
+
+        fun renderReaderContent() {
+            val activeBgColors = arrayOf("#00E676", "#00BCFF", "#FFA500")
+            val tabs = arrayOf(tabTrans, tabOrig, tabBilingual)
+            for (i in tabs.indices) {
+                val isSelected = (i == readerMode)
+                tabs[i].setTextColor(Color.parseColor(if (isSelected) "#1A1A1B" else "#888888"))
+                tabs[i].background = GradientDrawable().apply {
+                    setColor(Color.parseColor(if (isSelected) activeBgColors[i] else "#252526"))
+                    cornerRadius = 50f
+                }
+            }
+
+            when (readerMode) {
+                0 -> {
+                    val text = regions.mapNotNull { it.translated.takeIf { s -> s.isNotBlank() } }.joinToString("\n")
+                    tvReader.text = text.ifEmpty { "暂无译文" }
+                    tvReader.setTextColor(Color.WHITE)
+                }
+                1 -> {
+                    val text = regions.mapNotNull { it.original.takeIf { s -> s.isNotBlank() } }.joinToString("\n")
+                    tvReader.text = text.ifEmpty { "暂无原文" }
+                    tvReader.setTextColor(Color.parseColor("#BCE8FF"))
+                }
+                2 -> {
+                    val builder = android.text.SpannableStringBuilder()
+                    for (region in regions) {
+                        val orig = region.original.trim()
+                        val trans = region.translated.trim()
+                        if (orig.isEmpty() && trans.isEmpty()) continue
+                        if (builder.isNotEmpty()) builder.append("\n\n")
+
+                        if (orig.isNotEmpty()) {
+                            val start = builder.length
+                            builder.append(orig)
+                            builder.setSpan(
+                                android.text.style.ForegroundColorSpan(Color.parseColor("#88C8FF")),
+                                start, builder.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                            )
+                            builder.setSpan(
+                                android.text.style.RelativeSizeSpan(0.88f),
+                                start, builder.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                            )
+                        }
+                        if (orig.isNotEmpty() && trans.isNotEmpty()) builder.append("\n")
+                        if (trans.isNotEmpty()) {
+                            val start = builder.length
+                            builder.append(trans)
+                            builder.setSpan(
+                                android.text.style.ForegroundColorSpan(Color.WHITE),
+                                start, builder.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                            )
+                            builder.setSpan(
+                                android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
+                                start, builder.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                            )
+                        }
+                    }
+                    tvReader.text = if (builder.isEmpty()) "暂无内容" else builder
+                }
+            }
+            scroll.scrollTo(0, 0)
+        }
+
+        fun stopReaderTtsIfSpeaking() {
+            if (edgeTts.isSpeaking) {
+                edgeTts.stop()
+                updateLiveTranslateMuteState()
+                btnSpeak.text = "🔊 朗读"
+            }
+        }
+
+        tabTrans.setOnClickListener {
+            triggerVibration(25)
+            stopReaderTtsIfSpeaking()
+            readerMode = 0
+            renderReaderContent()
+        }
+        tabOrig.setOnClickListener {
+            triggerVibration(25)
+            stopReaderTtsIfSpeaking()
+            readerMode = 1
+            renderReaderContent()
+        }
+        tabBilingual.setOnClickListener {
+            triggerVibration(25)
+            stopReaderTtsIfSpeaking()
+            readerMode = 2
+            renderReaderContent()
+        }
+
+        btnFontMinus.setOnClickListener {
+            triggerVibration(20)
+            if (readerFontSize > 13f) {
+                readerFontSize -= 2f
+                tvReader.textSize = readerFontSize
+            }
+        }
+        btnFontPlus.setOnClickListener {
+            triggerVibration(20)
+            if (readerFontSize < 30f) {
+                readerFontSize += 2f
+                tvReader.textSize = readerFontSize
+            }
+        }
+
+        btnSpeak.setOnClickListener {
+            triggerVibration(40)
+            if (edgeTts.isSpeaking) {
+                stopReaderTtsIfSpeaking()
+            } else {
+                val speakOrig = (readerMode == 1)
+                val speakText = if (speakOrig) {
+                    regions.mapNotNull { it.original.takeIf { s -> s.isNotBlank() } }.joinToString("\n")
+                } else {
+                    regions.mapNotNull { it.translated.takeIf { s -> s.isNotBlank() } }.joinToString("\n")
+                }
+                if (speakText.isBlank()) {
+                    Toast.makeText(context, "⚠️ 暂无可朗读文本", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val voiceId = if (speakOrig) {
+                    getSmartVoiceId(ptVoiceName, ptLangName)
+                } else {
+                    getSmartVoiceId(myVoiceName, myLangName)
+                }
+                if (voiceId.startsWith("hy-AM")) {
+                    Toast.makeText(context, "⚠️ 该语种暂不支持语音", Toast.LENGTH_SHORT).show()
+                } else {
+                    edgeTts.speak(speakText, voiceId, false,
+                        onNodeSelected = { runOnUiThread { btnSpeak.text = "⏳ 连接中" } },
+                        onStart = {
+                            runOnUiThread {
+                                updateLiveTranslateMuteState()
+                                btnSpeak.text = "⏹️ 停止"
+                            }
+                        },
+                        onDone = {
+                            runOnUiThread {
+                                updateLiveTranslateMuteState()
+                                btnSpeak.text = "🔊 朗读"
+                            }
+                        }
+                    )
+                }
+            }
+        }
+
+        btnCopy.setOnClickListener {
+            triggerVibration(40)
+            val content = tvReader.text.toString().trim()
+            if (content.isNotEmpty()) {
+                val label = arrayOf("整页译文", "整页原文", "双语对照")[readerMode]
+                copyToClipboard(label, content)
+                btnCopy.text = "✅ 已复制"
+                btnCopy.postDelayed({ btnCopy.text = "📋 复制" }, 800)
+            }
+        }
+
+        renderReaderContent()
+
+        val readerDialog = AlertDialog.Builder(this)
+            .setCustomTitle(createCyberTitle("📖 KANE 文本阅读模式"))
+            .setView(layout)
+            .setPositiveButton("⬅️ 返回图片", null)
+            .setCancelable(true)
+            .create()
+
+        readerDialog.setOnDismissListener {
+            if (edgeTts.isSpeaking) {
+                edgeTts.stop()
+                updateLiveTranslateMuteState()
+            }
+        }
+
+        readerDialog.show()
+    }
+
     private fun showImageResultDialog(croppedBitmap: android.graphics.Bitmap?, regions: List<AiEngine.ImageRegion>) {
         val context = this
         val layout = LinearLayout(context).apply {
@@ -4105,6 +4435,7 @@ class MainActivity : AppCompatActivity() {
         layout.addView(toggleRow)
 
         var overlayScale = 1.0f
+        var isShowingTranslated = true
         val overlayViews = mutableListOf<StrokeTextView>()
 
         val fontControlRow = LinearLayout(context).apply {
@@ -4173,10 +4504,33 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val btnTextMode = TextView(context).apply {
+            text = "📖 文本阅读"
+            textSize = 13f
+            maxLines = 1
+            gravity = android.view.Gravity.CENTER
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.parseColor("#00BCFF"))
+            setPadding(35, 20, 35, 20)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = 20
+            }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#12202B"))
+                setStroke(2, Color.parseColor("#00BCFF"))
+                cornerRadius = 50f
+            }
+            setOnClickListener {
+                triggerVibration(30)
+                showArTextReaderDialog(regions, isShowingTranslated)
+            }
+        }
+
         pillGroup.addView(btnMinus)
         pillGroup.addView(tvScale)
         pillGroup.addView(btnPlus)
         fontControlRow.addView(pillGroup)
+        fontControlRow.addView(btnTextMode)
         layout.addView(fontControlRow)
 
         val frameLayout = FrameLayout(context).apply {
@@ -4195,7 +4549,6 @@ class MainActivity : AppCompatActivity() {
 
         // 🌟 新增 1：字幕样式状态机 (0: 默认半透底板, 1: 极简高透底板, 2: 无底色纯文字描边)
         var overlayStyleMode = 0
-        var isShowingTranslated = true
 
         fun updateOverlayState() {
             for ((index, region) in regions.withIndex()) {

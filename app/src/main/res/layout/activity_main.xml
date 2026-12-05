@@ -150,6 +150,18 @@
             app:layout_constraintStart_toStartOf="parent"
             app:layout_constraintEnd_toStartOf="@+id/btn_bottom_mic" />
 
+        <!-- 🌟 我方录音键呼吸光晕底板（纯 GPU 呼吸动画，零额外绘制开销） -->
+        <View
+            android:id="@+id/view_bottom_mic_glow"
+            android:layout_width="70dp"
+            android:layout_height="70dp"
+            android:clickable="false"
+            android:focusable="false"
+            app:layout_constraintTop_toTopOf="@id/btn_bottom_mic"
+            app:layout_constraintBottom_toBottomOf="@id/btn_bottom_mic"
+            app:layout_constraintStart_toStartOf="@id/btn_bottom_mic"
+            app:layout_constraintEnd_toEndOf="@id/btn_bottom_mic" />
+
         <TextView
             android:id="@+id/btn_bottom_mic"
             android:layout_width="48dp"
