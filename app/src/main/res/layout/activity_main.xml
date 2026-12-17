@@ -150,6 +150,26 @@
             app:layout_constraintStart_toStartOf="parent"
             app:layout_constraintEnd_toStartOf="@+id/btn_bottom_mic" />
 
+        <!-- 🌟 开机初始空白期合规提醒（与右下角相机按钮同高，有气泡或清屏后即永久退场） -->
+        <TextView
+            android:id="@+id/tv_initial_empty_tip"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="16dp"
+            android:layout_marginEnd="12dp"
+            android:clickable="false"
+            android:focusable="false"
+            android:gravity="center"
+            android:lineSpacingExtra="4dp"
+            android:text="🔒 温馨提示：请勿使用本APP翻译不宜公开之内容"
+            android:textColor="#666666"
+            android:textSize="12sp"
+            android:visibility="gone"
+            app:layout_constraintBottom_toBottomOf="@id/cl_camera_group"
+            app:layout_constraintEnd_toStartOf="@id/btn_bottom_mic"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toTopOf="@id/cl_camera_group" />
+
         <!-- 🌟 我方录音键呼吸光晕底板（纯 GPU 呼吸动画，零额外绘制开销） -->
         <View
             android:id="@+id/view_bottom_mic_glow"

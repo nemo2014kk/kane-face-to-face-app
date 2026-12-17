@@ -88,6 +88,8 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var rvTopChat: RecyclerView
     private lateinit var rvBottomChat: RecyclerView
+    private lateinit var tvInitialEmptyTip: TextView
+    private var isInitialEmptyTipDismissed = false
     private lateinit var topAdapter: ChatAdapter
     private lateinit var bottomAdapter: ChatAdapter
 
@@ -122,6 +124,39 @@ class MainActivity : AppCompatActivity() {
 
     private val resetIslandRunnable = Runnable { resetIsland() }
     private var micGlowAnimator: android.animation.ObjectAnimator? = null
+
+    private var privacyConsentDialog: AlertDialog? = null
+    private var micPermissionGuideDialog: AlertDialog? = null
+    private var isIslandStopButtonActive = false
+    private var pendingOnboardingAfterAudioPermission = false
+    private var isUserInitiatedAudioRequest = false
+
+    private val audioPermissionLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        val wasOnboarding = pendingOnboardingAfterAudioPermission
+        val wasUserInitiated = isUserInitiatedAudioRequest
+        pendingOnboardingAfterAudioPermission = false
+        isUserInitiatedAudioRequest = false
+
+        if (!isGranted && !isDestroyed && !isFinishing) {
+            val canAskAgain = ActivityCompat.shouldShowRequestPermissionRationale(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            )
+            if (wasUserInitiated && !canAskAgain) {
+                showMicPermissionSettingsDialog()
+            } else if (wasUserInitiated) {
+                Toast.makeText(this, "⚠️ 需要麦克风权限才能语音翻译，可再次点击授权", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "⚠️ 未授予麦克风权限，语音识别与同传功能暂不可用", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        if (wasOnboarding) {
+            checkAndGuideApiKeysIfNeeded()
+        }
+    }
 
     // 🌟 航天级防断片：将相机图片 URI 存入系统记忆体，防止 Activity 被杀导致失忆
     override fun onSaveInstanceState(outState: Bundle) {
@@ -169,14 +204,9 @@ class MainActivity : AppCompatActivity() {
         edgeTts = EdgeTtsEngine(this, fallbackTts)
         // 👇 注入这行：把系统的麦克风控制权交给我们的录音器
         audioProcessor.audioManager = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
-        // 🌟 新增：App开机时，兵分两路：一路去拉取更新缓存列表，另一路直接Ping上次存好的列表
-        fetchTtsNodesSilently()
 
         // 🌟 开机后台静默预热笔记本缓存，避免老机型首次打开笔记本时主线程读盘卡顿
         heavyTaskExecutor.execute { getNotebookData() }
-
-        // 🌟 新增：App冷启动时，立刻在后台静默唤醒HuggingFace容器
-        edgeTts.pingServer()
 
         btnTopMic = findViewById(R.id.btn_top_mic)
 
@@ -376,7 +406,7 @@ class MainActivity : AppCompatActivity() {
                 MotionEvent.ACTION_DOWN -> {
                     if (!checkAudioPermission()) {
                         isValidLivePress = false
-                        requestAudioPermission()
+                        requestAudioPermission(fromUserAction = true)
                         return@setOnTouchListener true
                     }
                     if (!isHeadsetPluggedIn()) {
@@ -598,6 +628,7 @@ class MainActivity : AppCompatActivity() {
 
         rvTopChat = findViewById(R.id.rv_top_chat)
         rvBottomChat = findViewById(R.id.rv_bottom_chat)
+        tvInitialEmptyTip = findViewById(R.id.tv_initial_empty_tip)
 
         layoutFullscreenOverlay = findViewById(R.id.layout_fullscreen_overlay)
         tvFullscreenText = findViewById(R.id.tv_fullscreen_text)
@@ -667,39 +698,75 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        var lastScaleEventTime = -1L
-        var lastScaleEventAction = -1
-        var lastScalePointerCount = -1
+        val fullscreenTouchSlop = android.view.ViewConfiguration.get(this).scaledTouchSlop
+        var fsDownTime = -1L
+        var fsDownRawX = 0f
+        var fsDownRawY = 0f
+        var fsHasMoved = false
+        var fsHadMultiTouch = false
 
         val fullscreenTouchListener = View.OnTouchListener { v, event ->
-            val isDuplicateFrame = (event.eventTime == lastScaleEventTime &&
-                    event.action == lastScaleEventAction &&
-                    event.pointerCount == lastScalePointerCount)
-            if (!isDuplicateFrame) {
-                lastScaleEventTime = event.eventTime
-                lastScaleEventAction = event.action
-                lastScalePointerCount = event.pointerCount
-                scaleGestureDetector.onTouchEvent(event)
-            }
-            if (event.pointerCount > 1) {
-                isScaling = true
-                scrollFullscreen.requestDisallowInterceptTouchEvent(true)
-            } else if (event.action == MotionEvent.ACTION_UP || event.action == MotionEvent.ACTION_CANCEL) {
-                scrollFullscreen.requestDisallowInterceptTouchEvent(false)
-                v.postDelayed({ isScaling = false }, 100)
+            scaleGestureDetector.onTouchEvent(event)
+
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    fsDownTime = event.downTime
+                    fsDownRawX = event.rawX
+                    fsDownRawY = event.rawY
+                    fsHasMoved = false
+                    fsHadMultiTouch = false
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    fsHadMultiTouch = true
+                    isScaling = true
+                    scrollFullscreen.requestDisallowInterceptTouchEvent(true)
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (event.pointerCount > 1) {
+                        fsHadMultiTouch = true
+                        isScaling = true
+                        scrollFullscreen.requestDisallowInterceptTouchEvent(true)
+                    } else if (!fsHasMoved && (
+                                kotlin.math.abs(event.rawX - fsDownRawX) > fullscreenTouchSlop ||
+                                        kotlin.math.abs(event.rawY - fsDownRawY) > fullscreenTouchSlop
+                                )
+                    ) {
+                        fsHasMoved = true
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    scrollFullscreen.requestDisallowInterceptTouchEvent(false)
+                    val movedDuringTap = fsHasMoved ||
+                            kotlin.math.abs(event.rawX - fsDownRawX) > fullscreenTouchSlop ||
+                            kotlin.math.abs(event.rawY - fsDownRawY) > fullscreenTouchSlop
+                    val isShortTap = (event.eventTime - event.downTime) < 350L
+
+                    // 🌟 仅当“未滑动 + 未双指缩放 + 短按轻点”时才退出全屏；滑动看字或缩放绝不误退
+                    if (event.downTime == fsDownTime && !isScaling && !fsHadMultiTouch && !movedDuringTap && isShortTap) {
+                        closeFullscreenAction.onClick(v)
+                    }
+                    v.postDelayed({ isScaling = false }, 100)
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    scrollFullscreen.requestDisallowInterceptTouchEvent(false)
+                    v.postDelayed({ isScaling = false }, 100)
+                }
             }
             false
         }
 
-        layoutFullscreenOverlay.setOnTouchListener(fullscreenTouchListener)
-        scrollFullscreen.setOnTouchListener(fullscreenTouchListener)
-        llFullscreenContent.setOnTouchListener(fullscreenTouchListener)
-        tvFullscreenText.setOnTouchListener(fullscreenTouchListener)
+        // 移除子视图点击拦截，统一由 scrollFullscreen 处理滚动、双指缩放与单点退出
+        layoutFullscreenOverlay.setOnClickListener(null)
+        scrollFullscreen.setOnClickListener(null)
+        llFullscreenContent.setOnClickListener(null)
+        tvFullscreenText.setOnClickListener(null)
+        llFullscreenContent.isClickable = false
+        tvFullscreenText.isClickable = false
 
-        layoutFullscreenOverlay.setOnClickListener(closeFullscreenAction)
-        scrollFullscreen.setOnClickListener(closeFullscreenAction)
-        llFullscreenContent.setOnClickListener(closeFullscreenAction)
-        tvFullscreenText.setOnClickListener(closeFullscreenAction)
+        layoutFullscreenOverlay.setOnTouchListener(null)
+        llFullscreenContent.setOnTouchListener(null)
+        tvFullscreenText.setOnTouchListener(null)
+        scrollFullscreen.setOnTouchListener(fullscreenTouchListener)
 
         val onLongClickAction = { msg: ChatMessage -> showBubbleOptionsDialog(msg) }
 
@@ -717,6 +784,7 @@ class MainActivity : AppCompatActivity() {
                     onStart = {
                         setIslandState("🔊   正在播报   ⏹️ ", "#00BCFF")
                         updateLiveTranslateMuteState()
+                        isIslandStopButtonActive = true
                         tvDynamicIsland.isClickable = true
                         tvDynamicIsland.setOnClickListener {
                             triggerVibration(50)
@@ -902,6 +970,14 @@ class MainActivity : AppCompatActivity() {
         rvTopChat.adapter = topAdapter
         rvBottomChat.adapter = bottomAdapter
 
+        bottomAdapter.registerAdapterDataObserver(object : androidx.recyclerview.widget.RecyclerView.AdapterDataObserver() {
+            override fun onItemRangeInserted(positionStart: Int, itemCount: Int) {
+                if (itemCount > 0) {
+                    dismissInitialEmptyTip()
+                }
+            }
+        })
+
         setupUIBackgrounds()
 
         val llFontControl = findViewById<LinearLayout>(R.id.ll_font_control)
@@ -1071,12 +1147,17 @@ class MainActivity : AppCompatActivity() {
                     .create()
                 if (!isFinishing && !isDestroyed) clearDialog.show()
             } else {
+                dismissInitialEmptyTip()
                 showTransientIslandMessage("✨ 屏幕已经是干净的啦", "#00FF00")
             }
         }
 
         loadSettings()
-        requestAudioPermission()
+        if (needsPrivacyConsent()) {
+            showPrivacyConsentDialog()
+        } else {
+            startServicesAfterPrivacyConsent(isJustConsented = false)
+        }
     }
     // 🌟 核心防线：物理耳机侦测器
     private fun isHeadsetPluggedIn(): Boolean {
@@ -1162,7 +1243,7 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
-    private fun showSettingsPanel() {
+    private fun showSettingsPanel(focusOnKeys: Boolean = false) {
         val context = this
         val layout = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -1424,6 +1505,28 @@ class MainActivity : AppCompatActivity() {
         // 🥈 【已下沉】AI 大模型 Key 与引擎卡片
         // ==========================================
         val engineCard = createCard()
+        if (focusOnKeys) {
+            (engineCard.background as? GradientDrawable)?.setStroke(3, Color.parseColor("#00E676"))
+            val onboardingBanner = TextView(context).apply {
+                text = "👋 欢迎使用！请先配置至少一个 API Key（从官网复制后直接粘贴即可自动校验并保存）：\n" +
+                        "• Groq Key（必配）：极速语音听写 + 主力翻译\n" +
+                        "• Gemini Key（强烈建议）：拍照 AR + 实时同传 + 备用翻译\n" +
+                        "• 下方 TTS 暗号（强烈建议，未填时自动降级为手机本地语音）"
+                setTextColor(Color.parseColor("#00E676"))
+                textSize = 12.5f
+                setLineSpacing(6f, 1.2f)
+                setPadding(24, 20, 24, 20)
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = 20
+                }
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#11241A"))
+                    setStroke(2, Color.parseColor("#00E676"))
+                    cornerRadius = 18f
+                }
+            }
+            engineCard.addView(onboardingBanner)
+        }
         layout.addView(engineCard)
 
         addTitle("🔑 Groq API Key【🌐 前往官网获取】", "https://console.groq.com/keys", engineCard)
@@ -1633,7 +1736,7 @@ class MainActivity : AppCompatActivity() {
         )
 
         addTitle(
-            "🔑 暗号 (Hugging Face 密钥，点我发邮件联系 KANE 获取)",
+            "🔑 TTS 暗号 (Hugging Face 密钥，点我发邮件联系 KANE 获取。提示：在安全软件列表后的“使用说明”所指向的云端内可以找到暗号，若您已取得暗号，不必发邮件重新获取。强烈建议填上，否则您将无法获得拟真发音)",
             "mailto:huizhen2018qz@gmail.com?subject=KANE%20Face-to-Face%20暗号申请【请表明身份】",
             ttsNodeCard,
             "#BBBBBB"
@@ -1739,10 +1842,15 @@ class MainActivity : AppCompatActivity() {
             .setOnCancelListener { loadSettings() }
             .create()
 
-        if (!isFinishing && !isDestroyed) settingsDialog.show()
+        if (!isFinishing && !isDestroyed) {
+            settingsDialog.show()
+            if (focusOnKeys) {
+                scroll.post { scroll.smoothScrollTo(0, engineCard.top) }
+            }
+        }
     }
 
-    private fun showInstructionManualDialog() {
+    private fun showInstructionManualDialog(fromPrivacyConsent: Boolean = false) {
         val context = this
         val layout = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -1870,7 +1978,7 @@ class MainActivity : AppCompatActivity() {
 
         // 署名留白区
         val tvFooter = TextView(context).apply {
-            text = "Designed & Developed by KANE\nVer 5.5.1 Pro"
+            text = "Designed & Developed by KANE\nVer 5.5.2 Pro"
             setTextColor(Color.parseColor("#666666"))
             textSize = 12f
             gravity = android.view.Gravity.CENTER
@@ -1882,7 +1990,7 @@ class MainActivity : AppCompatActivity() {
         // ================= 🌟 新增：独立且实体的赛博同意按钮 =================
         var dialog: AlertDialog? = null // 提前声明对话框变量
         val btnClose = TextView(context).apply {
-            text = "已阅并同意"
+            text = if (fromPrivacyConsent) "返回隐私提示" else "已阅并同意"
             setTextColor(Color.parseColor("#1A1A1B")) // 黑字
             textSize = 16f
             setTypeface(null, android.graphics.Typeface.BOLD)
@@ -2073,8 +2181,13 @@ class MainActivity : AppCompatActivity() {
                 MotionEvent.ACTION_DOWN -> {
                     if (!checkAudioPermission()) {
                         isValidPress = false
-                        requestAudioPermission()
-                        Toast.makeText(this@MainActivity, "⚠️ 请先授予麦克风权限", Toast.LENGTH_SHORT).show()
+                        requestAudioPermission(fromUserAction = true)
+                        return@setOnTouchListener true
+                    }
+                    if (aiEngine.groqApiKey.isBlank()) {
+                        isValidPress = false
+                        triggerVibration(30)
+                        Toast.makeText(this@MainActivity, "🔑 请先在 ⚙️ 设置填写 Groq API Key", Toast.LENGTH_SHORT).show()
                         return@setOnTouchListener true
                     }
                     if (isDialogRecording || isProcessingAudio) {
@@ -2210,6 +2323,347 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
+    private class SmartEditorController(
+        val container: FrameLayout,
+        val scrollToTop: () -> Unit,
+        val scrollToBottom: () -> Unit,
+        var isScrollable: Boolean = false
+    )
+
+    private fun attachSmartReadingEditor(
+        et: EditText,
+        accentColorHex: String,
+        density: Float,
+        onScrollableChanged: ((Boolean) -> Unit)? = null
+    ): SmartEditorController {
+        val context = this
+        val accentColor = Color.parseColor(accentColorHex)
+
+        // 🌟 禁止获焦时自动呼出键盘，由手势精确区分“滑动阅读”与“明确点击编辑”
+        et.showSoftInputOnFocus = false
+
+        // 右侧预留 14dp 内边距给 3dp 指示线，文字绝对不与细线重叠，0dp 额外宽度占用
+        et.setPadding(
+            et.paddingLeft,
+            et.paddingTop,
+            et.paddingRight.coerceAtLeast((14 * density).toInt()),
+            et.paddingBottom
+        )
+
+        val container = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            ).apply {
+                marginEnd = (4 * density).toInt()
+            }
+        }
+
+        et.layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        )
+
+        val trackWidth = (3 * density).toInt().coerceAtLeast(3)
+        val trackContainer = FrameLayout(context).apply {
+            visibility = View.GONE
+            isClickable = false
+            isFocusable = false
+            layoutParams = FrameLayout.LayoutParams(
+                trackWidth,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            ).apply {
+                gravity = android.view.Gravity.END
+                marginEnd = (5 * density).toInt()
+                topMargin = (10 * density).toInt()
+                bottomMargin = (10 * density).toInt()
+            }
+        }
+
+        val trackLine = View(context).apply {
+            isClickable = false
+            isFocusable = false
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#22FFFFFF"))
+                cornerRadius = 4f * density
+            }
+        }
+
+        val minThumbHeight = (20 * density).toInt()
+        val thumbView = View(context).apply {
+            isClickable = false
+            isFocusable = false
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                minThumbHeight
+            ).apply {
+                gravity = android.view.Gravity.TOP
+            }
+            background = GradientDrawable().apply {
+                setColor(accentColor)
+                cornerRadius = 4f * density
+            }
+        }
+
+        trackContainer.addView(trackLine)
+        trackContainer.addView(thumbView)
+        container.addView(et)
+        container.addView(trackContainer)
+
+        var lastThumbHeight = minThumbHeight
+        var controllerRef: SmartEditorController? = null
+
+        fun updateIndicator() {
+            val layout = et.layout ?: return
+            val viewportHeight = (et.height - et.compoundPaddingTop - et.compoundPaddingBottom).coerceAtLeast(1)
+            val contentHeight = layout.height
+            val maxScroll = (contentHeight - viewportHeight).coerceAtLeast(0)
+            val scrollableNow = maxScroll > (4 * density).toInt()
+
+            if (controllerRef?.isScrollable != scrollableNow) {
+                controllerRef?.isScrollable = scrollableNow
+                onScrollableChanged?.invoke(scrollableNow)
+            }
+
+            // 短文本一屏装得下时自动隐藏（预留 4dp 容差防边界闪烁）
+            if (!scrollableNow) {
+                if (trackContainer.visibility != View.GONE) trackContainer.visibility = View.GONE
+                if (et.scrollY != 0) et.scrollTo(0, 0)
+                return
+            }
+
+            if (trackContainer.visibility != View.VISIBLE) {
+                trackContainer.visibility = View.VISIBLE
+                trackContainer.post { updateIndicator() }
+            }
+
+            val clampedScroll = et.scrollY.coerceIn(0, maxScroll)
+            if (et.scrollY > maxScroll) {
+                et.scrollTo(et.scrollX, maxScroll)
+            }
+
+            val trackHeight = trackContainer.height
+            if (trackHeight <= 0) return
+
+            val ratio = (viewportHeight.toFloat() / contentHeight.toFloat()).coerceIn(0.08f, 1.0f)
+            val newThumbHeight = (trackHeight * ratio).toInt()
+                .coerceAtLeast(minThumbHeight)
+                .coerceAtMost(trackHeight)
+
+            if (kotlin.math.abs(newThumbHeight - lastThumbHeight) > 1) {
+                lastThumbHeight = newThumbHeight
+                thumbView.layoutParams = (thumbView.layoutParams as FrameLayout.LayoutParams).apply {
+                    height = newThumbHeight
+                }
+            }
+
+            val travel = (trackHeight - newThumbHeight).coerceAtLeast(0)
+            val progress = (clampedScroll.toFloat() / maxScroll.toFloat()).coerceIn(0f, 1f)
+            thumbView.translationY = travel * progress
+        }
+
+        // 实时监听滚动、框体/字号变化、文本变化，刷新细线滑块位置
+        et.setOnScrollChangeListener { _, _, _, _, _ -> updateIndicator() }
+        et.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            et.post { updateIndicator() }
+        }
+        et.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) {
+                et.post { updateIndicator() }
+            }
+        })
+
+        // 🌟 滑动阅读 vs 明确点击编辑：精确隔离输入法弹出时机
+        val touchSlop = android.view.ViewConfiguration.get(context).scaledTouchSlop
+        var downX = 0f
+        var downY = 0f
+        var isDragging = false
+        var hadFocusAtDown = false
+        var temporarilyBlockedFocus = false
+
+        et.setOnTouchListener { v, event ->
+            val canScroll = et.canScrollVertically(1) || et.canScrollVertically(-1)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.x
+                    downY = event.y
+                    isDragging = false
+                    hadFocusAtDown = et.hasFocus()
+                    temporarilyBlockedFocus = false
+                    if (canScroll) {
+                        v.parent.requestDisallowInterceptTouchEvent(true)
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (canScroll) {
+                        v.parent.requestDisallowInterceptTouchEvent(true)
+                    }
+                    if (!isDragging && (kotlin.math.abs(event.x - downX) > touchSlop || kotlin.math.abs(event.y - downY) > touchSlop)) {
+                        isDragging = true
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    v.parent.requestDisallowInterceptTouchEvent(false)
+                    val isExplicitTap = !isDragging && (event.eventTime - event.downTime) < 350L
+                    if (isExplicitTap) {
+                        et.post {
+                            if (!isDestroyed && !isFinishing) {
+                                et.requestFocus()
+                                val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+                                imm?.showSoftInput(et, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+                            }
+                        }
+                    } else if (!hadFocusAtDown && isDragging) {
+                        // 纯滑动阅读且此前未获焦：拦截 ACTION_UP 自动抢焦跳回光标，同时保留原生惯性滚动
+                        et.isFocusableInTouchMode = false
+                        temporarilyBlockedFocus = true
+                        et.post {
+                            if (temporarilyBlockedFocus) {
+                                et.isFocusableInTouchMode = true
+                                temporarilyBlockedFocus = false
+                            }
+                        }
+                    }
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    v.parent.requestDisallowInterceptTouchEvent(false)
+                    if (temporarilyBlockedFocus) {
+                        et.isFocusableInTouchMode = true
+                        temporarilyBlockedFocus = false
+                    }
+                }
+            }
+            false
+        }
+
+        val controller = SmartEditorController(
+            container = container,
+            scrollToTop = {
+                et.setSelection(0)
+                et.scrollTo(0, 0)
+                et.post {
+                    et.scrollTo(0, 0)
+                    updateIndicator()
+                }
+            },
+            scrollToBottom = {
+                val textLen = et.text?.length ?: 0
+                et.setSelection(textLen)
+                et.post {
+                    val layout = et.layout
+                    if (layout != null) {
+                        val viewportHeight = (et.height - et.compoundPaddingTop - et.compoundPaddingBottom).coerceAtLeast(1)
+                        val maxScroll = (layout.height - viewportHeight).coerceAtLeast(0)
+                        et.scrollTo(0, maxScroll)
+                    }
+                    updateIndicator()
+                }
+            }
+        )
+        controllerRef = controller
+        return controller
+    }
+
+    private fun createDragResizeHandle(
+        isTopHandle: Boolean,
+        density: Float,
+        accentColorHex: () -> String,
+        getCurrentHeight: () -> Int,
+        getMinHeight: () -> Int,
+        getMaxHeight: () -> Int,
+        getDefaultHeight: () -> Int,
+        onDragStart: () -> Unit,
+        onHeightChanged: (Int) -> Unit,
+        onDragEnd: (Int, Boolean) -> Unit
+    ): FrameLayout {
+        val context = this
+        val idleBarColor = Color.parseColor("#4A4A4E")
+        val handleBar = View(context).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                (44 * density).toInt(),
+                (4 * density).toInt().coerceAtLeast(4)
+            ).apply {
+                gravity = android.view.Gravity.CENTER
+            }
+            background = GradientDrawable().apply {
+                setColor(idleBarColor)
+                cornerRadius = 4f * density
+            }
+        }
+
+        val hitArea = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (22 * density).toInt()
+            )
+            addView(handleBar)
+        }
+
+        var downRawY = 0f
+        var startHeight = 0
+        var lastTapTime = 0L
+        var hasDragged = false
+        val touchSlop = android.view.ViewConfiguration.get(context).scaledTouchSlop
+
+        hitArea.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.parent.requestDisallowInterceptTouchEvent(true)
+                    downRawY = event.rawY
+                    startHeight = getCurrentHeight()
+                    hasDragged = false
+                    onDragStart()
+                    (handleBar.background as? GradientDrawable)?.setColor(Color.parseColor(accentColorHex()))
+                    triggerVibration(15)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = event.rawY - downRawY
+                    if (!hasDragged && kotlin.math.abs(dy) > touchSlop) {
+                        hasDragged = true
+                    }
+                    // 🌟 弹窗垂直居中，增量 ×2 让被拖拽边缘 1:1 死死粘在手指下
+                    val signedDelta = if (isTopHandle) -dy else dy
+                    val newHeight = (startHeight + signedDelta * 2f).toInt()
+                        .coerceIn(getMinHeight(), getMaxHeight())
+                    onHeightChanged(newHeight)
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.parent.requestDisallowInterceptTouchEvent(false)
+                    (handleBar.background as? GradientDrawable)?.setColor(idleBarColor)
+                    if (!hasDragged && event.actionMasked == MotionEvent.ACTION_UP) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastTapTime < 300L) {
+                            lastTapTime = 0L
+                            val defHeight = getDefaultHeight().coerceIn(getMinHeight(), getMaxHeight())
+                            onHeightChanged(defHeight)
+                            onDragEnd(defHeight, true)
+                            triggerVibration(30)
+                            Toast.makeText(context, "↺ 已恢复默认窗口高度", Toast.LENGTH_SHORT).show()
+                        } else {
+                            lastTapTime = now
+                            onDragEnd(getCurrentHeight(), false)
+                        }
+                    } else {
+                        onDragEnd(getCurrentHeight(), false)
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        return hitArea
+    }
+
     private fun showTextInputDialog(initialText: String = "", initialNoteId: String? = null) {
         currentTextInputDialog?.dismiss()
 
@@ -2217,14 +2671,20 @@ class MainActivity : AppCompatActivity() {
         val density = context.resources.displayMetrics.density
         val screenHeight = context.resources.displayMetrics.heightPixels
 
-        // 🌟 多分辨率自适应聚焦框高度：占屏幕 36%，保底 268dp 让上下两组按钮留出充足间距，封顶 390dp 兼容大屏
-        val minBoxHeight = (268 * density).toInt()
-        val maxBoxHeight = (390 * density).toInt()
-        val focusedBoxHeight = (screenHeight * 0.36f).toInt().coerceIn(minBoxHeight, maxBoxHeight)
+        // 🌟 最小 255dp 保护右侧 6 颗按钮不挤压；最大支持拉到屏幕 72%；支持记忆上次自定义高度
+        val minBoxHeight = (255 * density).toInt()
+        val maxBoxHeight = (screenHeight * 0.72f).toInt().coerceAtLeast((360 * density).toInt())
+        val defaultBoxHeight = (screenHeight * 0.36f).toInt().coerceIn((268 * density).toInt(), (390 * density).toInt())
+        val savedBoxHeightDp = sharedPrefs.getFloat("editor_box_height_dp", -1f)
+        var focusedBoxHeight = if (savedBoxHeightDp > 0f) {
+            (savedBoxHeightDp * density).toInt().coerceIn(minBoxHeight, maxBoxHeight)
+        } else {
+            defaultBoxHeight
+        }
 
         val layout = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding((15 * density).toInt(), (14 * density).toInt(), (15 * density).toInt(), (12 * density).toInt())
+            setPadding((15 * density).toInt(), (6 * density).toInt(), (15 * density).toInt(), (6 * density).toInt())
             layoutTransition = android.animation.LayoutTransition()
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#1A1A1B"))
@@ -2234,11 +2694,16 @@ class MainActivity : AppCompatActivity() {
         }
 
         var topNotebookBtn: TextView? = null
+        var universalFontSize = sharedPrefs.getFloat("editor_font_size", 16f).coerceIn(12f, 36f)
+
+        var onAnyModuleScrollableChanged: (() -> Unit)? = null
 
         class ModuleUI(
             val root: LinearLayout,
             val title: TextView,
             val inputRow: LinearLayout,
+            val editorBox: FrameLayout,
+            val editorCtrl: SmartEditorController,
             val et: EditText,
             val btnContainer: LinearLayout,
             val speakerBtn: TextView,
@@ -2324,15 +2789,11 @@ class MainActivity : AppCompatActivity() {
                 hint = "输入文字 / Type here..."
                 setHintTextColor(android.graphics.Color.parseColor("#555555"))
                 setTextColor(android.graphics.Color.WHITE)
-                textSize = 16f
+                textSize = universalFontSize
                 setPadding(30, 24, 30, 24)
                 gravity = android.view.Gravity.TOP or android.view.Gravity.START
                 inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                isVerticalScrollBarEnabled = true
-                scrollBarStyle = View.SCROLLBARS_INSIDE_INSET
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginEnd = (4 * density).toInt()
-                }
+                isVerticalScrollBarEnabled = false
                 background = android.graphics.drawable.GradientDrawable().apply {
                     setColor(android.graphics.Color.parseColor("#0F0F0F"))
                     setStroke(2, android.graphics.Color.DKGRAY)
@@ -2340,15 +2801,8 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // 🌟 框内文字滚动防抢断：当文字超出固定框高度时，允许在框内独立上下滑动浏览
-            et.setOnTouchListener { v, event ->
-                if (et.hasFocus() && (et.canScrollVertically(1) || et.canScrollVertically(-1))) {
-                    v.parent.requestDisallowInterceptTouchEvent(true)
-                    if (event.action == MotionEvent.ACTION_UP || event.action == MotionEvent.ACTION_CANCEL) {
-                        v.parent.requestDisallowInterceptTouchEvent(false)
-                    }
-                }
-                false
+            val editorCtrl = attachSmartReadingEditor(et, activeColor, density) {
+                onAnyModuleScrollableChanged?.invoke()
             }
 
             val btnSize = (40 * density).toInt()
@@ -2488,11 +2942,11 @@ class MainActivity : AppCompatActivity() {
             btnContainer.addView(topBtnGroup)
             btnContainer.addView(spacer)
             btnContainer.addView(bottomBtnGroup)
-            inputRow.addView(et)
+            inputRow.addView(editorCtrl.container)
             inputRow.addView(btnContainer)
             moduleLayout.addView(inputRow)
 
-            val moduleUi = ModuleUI(moduleLayout, title, inputRow, et, btnContainer, speakerBtn, btnSaveInPlace, activeColor)
+            val moduleUi = ModuleUI(moduleLayout, title, inputRow, editorCtrl.container, editorCtrl, et, btnContainer, speakerBtn, btnSaveInPlace, activeColor)
             moduleUi.bindNote(null)
 
             // ➕ 另存新档：始终在笔记本顶部新建一条，并把输入框绑定到这个新档
@@ -2660,38 +3114,59 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
         }
 
-        var universalFontSize = 16f
+        fun getActiveModule(): ModuleUI {
+            val isTopActive = (topModule.inputRow.visibility == View.VISIBLE && bottomModule.inputRow.visibility == View.GONE)
+            return if (isTopActive) topModule else bottomModule
+        }
 
-        val btnUniversalMinus = TextView(context).apply {
-            text = "➖ 缩小"
-            setTextColor(Color.parseColor("#888888"))
-            textSize = 14f
+        val btnUniversalTop = TextView(context).apply {
+            text = "⬆️ 顶"
+            setTextColor(Color.parseColor("#444444"))
+            textSize = 13f
+            maxLines = 1
             setTypeface(null, android.graphics.Typeface.BOLD)
             gravity = android.view.Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.85f)
+            setPadding(0, 14, 0, 8)
+            setOnClickListener {
+                triggerVibration(20)
+                getActiveModule().editorCtrl.scrollToTop()
+            }
+        }
+
+        val btnUniversalMinus = TextView(context).apply {
+            text = "A-"
+            setTextColor(Color.parseColor("#888888"))
+            textSize = 14f
+            maxLines = 1
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            gravity = android.view.Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.75f)
             setPadding(0, 14, 0, 8)
             setOnClickListener {
                 triggerVibration(20)
                 if (universalFontSize > 12f) {
-                    universalFontSize -= 2f
+                    universalFontSize = (universalFontSize - 2f).coerceAtLeast(12f)
                     topModule.et.textSize = universalFontSize
                     bottomModule.et.textSize = universalFontSize
+                    sharedPrefs.edit().putFloat("editor_font_size", universalFontSize).apply()
                 }
             }
         }
 
         val btnUniversalFullscreen = TextView(context).apply {
-            text = "⛶ 全屏展示"
+            text = "⛶ 全屏"
             setTextColor(android.graphics.Color.parseColor("#00E676"))
-            textSize = 15f
+            textSize = 14f
+            maxLines = 1
             setTypeface(null, android.graphics.Typeface.BOLD)
             gravity = android.view.Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.15f)
             setPadding(0, 14, 0, 8)
             setOnClickListener {
-                val isTopActive = topModule.inputRow.visibility == View.VISIBLE
-                val activeModule = if (isTopActive) topModule else bottomModule
-                val activeColor = if (isTopActive) "#00BCFF" else "#00E676"
+                val activeModule = getActiveModule()
+                val isTopActive = (activeModule == topModule)
+                val activeColor = activeModule.activeColor
                 val draftText = activeModule.et.text.toString().trim()
 
                 if (draftText.isNotEmpty()) {
@@ -2713,27 +3188,109 @@ class MainActivity : AppCompatActivity() {
         }
 
         val btnUniversalPlus = TextView(context).apply {
-            text = "➕ 放大"
+            text = "A+"
             setTextColor(Color.parseColor("#888888"))
             textSize = 14f
+            maxLines = 1
             setTypeface(null, android.graphics.Typeface.BOLD)
             gravity = android.view.Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.75f)
             setPadding(0, 14, 0, 8)
             setOnClickListener {
                 triggerVibration(20)
                 if (universalFontSize < 36f) {
-                    universalFontSize += 2f
+                    universalFontSize = (universalFontSize + 2f).coerceAtMost(36f)
                     topModule.et.textSize = universalFontSize
                     bottomModule.et.textSize = universalFontSize
+                    sharedPrefs.edit().putFloat("editor_font_size", universalFontSize).apply()
                 }
             }
         }
 
+        val btnUniversalBottom = TextView(context).apply {
+            text = "⬇️ 底"
+            setTextColor(Color.parseColor("#444444"))
+            textSize = 13f
+            maxLines = 1
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            gravity = android.view.Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.85f)
+            setPadding(0, 14, 0, 8)
+            setOnClickListener {
+                triggerVibration(20)
+                getActiveModule().editorCtrl.scrollToBottom()
+            }
+        }
+
+        fun updateBottomJumpButtons() {
+            val activeModule = getActiveModule()
+            val canScroll = activeModule.editorCtrl.isScrollable
+            val jumpColor = Color.parseColor(if (canScroll) activeModule.activeColor else "#444444")
+            btnUniversalTop.setTextColor(jumpColor)
+            btnUniversalBottom.setTextColor(jumpColor)
+        }
+        onAnyModuleScrollableChanged = { updateBottomJumpButtons() }
+
+        universalControlBar.addView(btnUniversalTop)
         universalControlBar.addView(btnUniversalMinus)
         universalControlBar.addView(btnUniversalFullscreen)
         universalControlBar.addView(btnUniversalPlus)
+        universalControlBar.addView(btnUniversalBottom)
         layout.addView(universalControlBar)
+
+        fun setDragTransitionEnabled(enabled: Boolean) {
+            val lt = { if (enabled) android.animation.LayoutTransition() else null }
+            layout.layoutTransition = lt()
+            topModule.root.layoutTransition = lt()
+            topModule.inputRow.layoutTransition = lt()
+            bottomModule.root.layoutTransition = lt()
+            bottomModule.inputRow.layoutTransition = lt()
+        }
+
+        fun applyFocusedBoxHeight(newHeight: Int) {
+            focusedBoxHeight = newHeight
+            val active = getActiveModule()
+            active.editorBox.layoutParams = (active.editorBox.layoutParams as LinearLayout.LayoutParams).apply { height = newHeight }
+            active.btnContainer.layoutParams = (active.btnContainer.layoutParams as LinearLayout.LayoutParams).apply { height = newHeight }
+        }
+
+        fun saveOrResetBoxHeight(finalHeight: Int, isReset: Boolean) {
+            setDragTransitionEnabled(true)
+            if (isReset) {
+                sharedPrefs.edit().remove("editor_box_height_dp").apply()
+            } else {
+                sharedPrefs.edit().putFloat("editor_box_height_dp", finalHeight / density).apply()
+            }
+        }
+
+        val topDragHandle = createDragResizeHandle(
+            isTopHandle = true,
+            density = density,
+            accentColorHex = { getActiveModule().activeColor },
+            getCurrentHeight = { focusedBoxHeight },
+            getMinHeight = { minBoxHeight },
+            getMaxHeight = { maxBoxHeight },
+            getDefaultHeight = { defaultBoxHeight },
+            onDragStart = { setDragTransitionEnabled(false) },
+            onHeightChanged = { newH -> applyFocusedBoxHeight(newH) },
+            onDragEnd = { finalH, isReset -> saveOrResetBoxHeight(finalH, isReset) }
+        )
+
+        val bottomDragHandle = createDragResizeHandle(
+            isTopHandle = false,
+            density = density,
+            accentColorHex = { getActiveModule().activeColor },
+            getCurrentHeight = { focusedBoxHeight },
+            getMinHeight = { minBoxHeight },
+            getMaxHeight = { maxBoxHeight },
+            getDefaultHeight = { defaultBoxHeight },
+            onDragStart = { setDragTransitionEnabled(false) },
+            onHeightChanged = { newH -> applyFocusedBoxHeight(newH) },
+            onDragEnd = { finalH, isReset -> saveOrResetBoxHeight(finalH, isReset) }
+        )
+
+        layout.addView(topDragHandle, 0)
+        layout.addView(bottomDragHandle)
 
         fun updateSpeakerState(module: ModuleUI, hasFocus: Boolean, currentText: String) {
             if (hasFocus || currentText.isNotEmpty()) module.speakerBtn.visibility = View.VISIBLE
@@ -2748,11 +3305,15 @@ class MainActivity : AppCompatActivity() {
             // 🌟 锁定固定高度 + 取消行数限制，缩放字号时只换行不撑爆弹窗
             topModule.et.minLines = 1
             topModule.et.maxLines = Int.MAX_VALUE
-            topModule.et.layoutParams = (topModule.et.layoutParams as LinearLayout.LayoutParams).apply { height = focusedBoxHeight }
+            topModule.editorBox.layoutParams = (topModule.editorBox.layoutParams as LinearLayout.LayoutParams).apply { height = focusedBoxHeight }
+            topModule.et.layoutParams = (topModule.et.layoutParams as FrameLayout.LayoutParams).apply { height = FrameLayout.LayoutParams.MATCH_PARENT }
             topModule.btnContainer.layoutParams = (topModule.btnContainer.layoutParams as LinearLayout.LayoutParams).apply { height = focusedBoxHeight }
             bottomModule.inputRow.visibility = View.GONE
             bottomModule.title.text = "👉 点击切换：我方输入【 ${myLangName} 】"
             universalControlBar.visibility = View.VISIBLE
+            topDragHandle.visibility = View.VISIBLE
+            bottomDragHandle.visibility = View.VISIBLE
+            updateBottomJumpButtons()
         }
 
         fun switchToBottomFocus() {
@@ -2763,19 +3324,26 @@ class MainActivity : AppCompatActivity() {
             // 🌟 锁定固定高度 + 取消行数限制，缩放字号时只换行不撑爆弹窗
             bottomModule.et.minLines = 1
             bottomModule.et.maxLines = Int.MAX_VALUE
-            bottomModule.et.layoutParams = (bottomModule.et.layoutParams as LinearLayout.LayoutParams).apply { height = focusedBoxHeight }
+            bottomModule.editorBox.layoutParams = (bottomModule.editorBox.layoutParams as LinearLayout.LayoutParams).apply { height = focusedBoxHeight }
+            bottomModule.et.layoutParams = (bottomModule.et.layoutParams as FrameLayout.LayoutParams).apply { height = FrameLayout.LayoutParams.MATCH_PARENT }
             bottomModule.btnContainer.layoutParams = (bottomModule.btnContainer.layoutParams as LinearLayout.LayoutParams).apply { height = focusedBoxHeight }
             topModule.inputRow.visibility = View.GONE
             topModule.title.text = "👉 点击切换：对方输入【 ${ptLangName} 】"
             universalControlBar.visibility = View.VISIBLE
+            topDragHandle.visibility = View.VISIBLE
+            bottomDragHandle.visibility = View.VISIBLE
+            updateBottomJumpButtons()
         }
 
         fun resetInitialState() {
             topModule.title.text = "✍️ 对方文字输入【 ${ptLangName} 】"
             topModule.inputRow.visibility = View.VISIBLE
             topModule.btnContainer.visibility = View.GONE
-            topModule.et.layoutParams = (topModule.et.layoutParams as LinearLayout.LayoutParams).apply {
+            topModule.editorBox.layoutParams = (topModule.editorBox.layoutParams as LinearLayout.LayoutParams).apply {
                 height = LinearLayout.LayoutParams.WRAP_CONTENT
+            }
+            topModule.et.layoutParams = (topModule.et.layoutParams as FrameLayout.LayoutParams).apply {
+                height = FrameLayout.LayoutParams.WRAP_CONTENT
             }
             topModule.et.minLines = 2
             topModule.et.maxLines = 4
@@ -2783,13 +3351,18 @@ class MainActivity : AppCompatActivity() {
             bottomModule.title.text = "✍️ 我方文字输入【 ${myLangName} 】"
             bottomModule.inputRow.visibility = View.VISIBLE
             bottomModule.btnContainer.visibility = View.GONE
-            bottomModule.et.layoutParams = (bottomModule.et.layoutParams as LinearLayout.LayoutParams).apply {
+            bottomModule.editorBox.layoutParams = (bottomModule.editorBox.layoutParams as LinearLayout.LayoutParams).apply {
                 height = LinearLayout.LayoutParams.WRAP_CONTENT
+            }
+            bottomModule.et.layoutParams = (bottomModule.et.layoutParams as FrameLayout.LayoutParams).apply {
+                height = FrameLayout.LayoutParams.WRAP_CONTENT
             }
             bottomModule.et.minLines = 2
             bottomModule.et.maxLines = 4
 
             universalControlBar.visibility = View.GONE
+            topDragHandle.visibility = View.GONE
+            bottomDragHandle.visibility = View.GONE
         }
 
         // 🌟 右上角常驻 📚 笔记本点击：自动填入当前聚焦输入框（若尚未聚焦任一框，默认展开下方我方框并填入）
@@ -2800,7 +3373,8 @@ class MainActivity : AppCompatActivity() {
                 val targetModule = if (isTopActive) topModule else bottomModule
                 if (isTopActive) switchToTopFocus() else switchToBottomFocus()
                 targetModule.et.setText(content)
-                targetModule.et.setSelection(content.length)
+                targetModule.et.setSelection(0)
+                targetModule.et.post { targetModule.et.scrollTo(0, 0) }
                 targetModule.bindNote(noteId)
             }
         }
@@ -2842,13 +3416,15 @@ class MainActivity : AppCompatActivity() {
         if (initialText.isNotEmpty()) {
             if (lastActiveInputIsTop) {
                 topModule.et.setText(initialText)
-                topModule.et.setSelection(initialText.length)
+                topModule.et.setSelection(0)
+                topModule.et.post { topModule.et.scrollTo(0, 0) }
                 topModule.bindNote(initialNoteId)
                 switchToTopFocus()
                 updateSpeakerState(topModule, topModule.et.hasFocus(), initialText)
             } else {
                 bottomModule.et.setText(initialText)
-                bottomModule.et.setSelection(initialText.length)
+                bottomModule.et.setSelection(0)
+                bottomModule.et.post { bottomModule.et.scrollTo(0, 0) }
                 bottomModule.bindNote(initialNoteId)
                 switchToBottomFocus()
                 updateSpeakerState(bottomModule, bottomModule.et.hasFocus(), initialText)
@@ -2909,6 +3485,390 @@ class MainActivity : AppCompatActivity() {
 
         btnBottomMic.text = "🎙️\n${myLangName.take(1)}"
         btnTopMic.text = "🎙️\n${ptLangName.take(1)}"
+
+        if (!edgeTts.isSpeaking && !isCurrentlyRecordingClassic) resetIsland()
+    }
+
+    private fun getCurrentVersionName(): String {
+        return try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0"
+        } catch (e: Exception) {
+            "1.0"
+        }
+    }
+
+    private fun needsPrivacyConsent(): Boolean {
+        val agreedVersion = sharedPrefs.getString("privacy_agreed_app_version", "") ?: ""
+        if (agreedVersion.isBlank()) return true
+        // 复用版本比对算法：只要 versionName 升级（如 5.5.1 -> 5.5.2），即便 versionCode 不改也会再次弹出
+        return isNewerVersion(getCurrentVersionName(), agreedVersion)
+    }
+
+    private fun showInitialEmptyTipIfNeeded() {
+        if (isDestroyed || isFinishing) return
+        if (isInitialEmptyTipDismissed) return
+        if (topAdapter.itemCount > 0 || bottomAdapter.itemCount > 0) {
+            isInitialEmptyTipDismissed = true
+            tvInitialEmptyTip.visibility = View.GONE
+            return
+        }
+        if (tvInitialEmptyTip.visibility != View.VISIBLE) {
+            tvInitialEmptyTip.alpha = 0f
+            tvInitialEmptyTip.visibility = View.VISIBLE
+            tvInitialEmptyTip.animate().alpha(1f).setDuration(300).start()
+        }
+    }
+
+    private fun dismissInitialEmptyTip() {
+        if (isInitialEmptyTipDismissed) return
+        isInitialEmptyTipDismissed = true
+        if (tvInitialEmptyTip.visibility == View.VISIBLE) {
+            tvInitialEmptyTip.animate().cancel()
+            tvInitialEmptyTip.animate()
+                .alpha(0f)
+                .setDuration(200)
+                .withEndAction {
+                    tvInitialEmptyTip.visibility = View.GONE
+                }
+                .start()
+        }
+    }
+
+    private fun startServicesAfterPrivacyConsent(isJustConsented: Boolean) {
+        showInitialEmptyTipIfNeeded()
+        // 🌟 同意后再后台联网：拉取缓存节点列表 & 唤醒 HuggingFace 容器（首次同意引导期间暂缓版本更新弹窗，防撞车）
+        fetchTtsNodesSilently(suppressUpdateDialog = isJustConsented)
+        edgeTts.pingServer()
+
+        if (!checkAudioPermission()) {
+            // 首次/新版确认后主动询问一次；平时重启仅在未永久拒绝时才询问，避免打扰
+            if (isJustConsented || ActivityCompat.shouldShowRequestPermissionRationale(this, Manifest.permission.RECORD_AUDIO)) {
+                requestAudioPermission(fromPrivacyOnboarding = isJustConsented, fromUserAction = false)
+            }
+        } else if (isJustConsented) {
+            checkAndGuideApiKeysIfNeeded()
+        }
+    }
+
+    private fun checkAndGuideApiKeysIfNeeded() {
+        if (isDestroyed || isFinishing) return
+        if (aiEngine.groqApiKey.isBlank() && aiEngine.geminiApiKey.isBlank()) {
+            showSettingsPanel(focusOnKeys = true)
+        }
+    }
+
+    private fun showMicPermissionSettingsDialog() {
+        if (isFinishing || isDestroyed || micPermissionGuideDialog?.isShowing == true) return
+
+        val context = this
+        val density = resources.displayMetrics.density
+
+        val layout = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((20 * density).toInt(), (18 * density).toInt(), (20 * density).toInt(), (18 * density).toInt())
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1A1A1B"))
+                cornerRadius = 40f
+                setStroke(4, Color.parseColor("#333333"))
+            }
+        }
+
+        val tvTitle = TextView(context).apply {
+            text = "🎙️ 麦克风权限已被系统关闭"
+            textSize = 16f
+            setTextColor(Color.parseColor("#FFA500"))
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setPadding(0, 0, 0, (10 * density).toInt())
+        }
+
+        val tvDesc = TextView(context).apply {
+            text = "您此前拒绝了录音权限，安卓系统已禁止软件再次弹出授权框。\n\n如需使用语音翻译、实时同传或语音打字功能，请前往系统设置手动开启【麦克风】权限（文字打字与拍照翻译不受影响）。"
+            textSize = 14f
+            setTextColor(Color.parseColor("#CCCCCC"))
+            setLineSpacing(8f, 1.25f)
+            setPadding(0, 0, 0, (18 * density).toInt())
+        }
+
+        val actionRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+
+        val btnLater = TextView(context).apply {
+            text = "暂不开启"
+            textSize = 14f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.parseColor("#CCCCCC"))
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, (12 * density).toInt(), 0, (12 * density).toInt())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = (10 * density).toInt()
+            }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#252526"))
+                setStroke(2, Color.parseColor("#555555"))
+                cornerRadius = 25f
+            }
+            setOnClickListener {
+                triggerVibration(20)
+                micPermissionGuideDialog?.dismiss()
+                micPermissionGuideDialog = null
+            }
+        }
+
+        val btnGoSettings = TextView(context).apply {
+            text = "⚙️ 前往系统设置"
+            textSize = 14f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.parseColor("#1A1A1B"))
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, (12 * density).toInt(), 0, (12 * density).toInt())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.25f)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#00E676"))
+                cornerRadius = 25f
+            }
+            setOnClickListener {
+                triggerVibration(35)
+                micPermissionGuideDialog?.dismiss()
+                micPermissionGuideDialog = null
+                try {
+                    val intent = android.content.Intent(
+                        android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        android.net.Uri.fromParts("package", packageName, null)
+                    )
+                    startActivity(intent)
+                } catch (e: Exception) {
+                    Toast.makeText(context, "无法自动跳转，请在手机设置中手动开启麦克风权限", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+
+        actionRow.addView(btnLater)
+        actionRow.addView(btnGoSettings)
+        layout.addView(tvTitle)
+        layout.addView(tvDesc)
+        layout.addView(actionRow)
+
+        micPermissionGuideDialog = AlertDialog.Builder(this)
+            .setView(layout)
+            .create().apply {
+                window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+                show()
+                val dialogWidth = (resources.displayMetrics.widthPixels * 0.90).toInt()
+                window?.setLayout(dialogWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
+    }
+
+    private fun showPrivacyConsentDialog() {
+        if (isFinishing || isDestroyed || privacyConsentDialog?.isShowing == true) return
+
+        val context = this
+        val density = resources.displayMetrics.density
+
+        val layout = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((18 * density).toInt(), (18 * density).toInt(), (18 * density).toInt(), (16 * density).toInt())
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1A1A1B"))
+                cornerRadius = 40f
+                setStroke(4, Color.parseColor("#333333"))
+            }
+        }
+
+        val tvTitle = TextView(context).apply {
+            text = "🔖 隐私与安全提示"
+            textSize = 18f
+            setTextColor(Color.WHITE)
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setPadding(0, 0, 0, (12 * density).toInt())
+        }
+        layout.addView(tvTitle)
+
+        val bodyContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        fun addClause(numTitle: String, content: CharSequence, clickable: Boolean = false) {
+            val tv = TextView(context).apply {
+                val sb = android.text.SpannableStringBuilder()
+                val titleSpan = android.text.SpannableString(numTitle)
+                titleSpan.setSpan(
+                    android.text.style.ForegroundColorSpan(Color.parseColor("#00E676")),
+                    0, numTitle.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                titleSpan.setSpan(
+                    android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
+                    0, numTitle.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                sb.append(titleSpan).append(content)
+                text = sb
+                setTextColor(Color.parseColor("#CCCCCC"))
+                textSize = 13.5f
+                setLineSpacing(8f, 1.25f)
+                setPadding(0, 0, 0, (10 * density).toInt())
+                if (clickable) {
+                    movementMethod = android.text.method.LinkMovementMethod.getInstance()
+                    highlightColor = Color.TRANSPARENT
+                }
+            }
+            bodyContainer.addView(tv)
+        }
+
+        addClause(
+            "1、切勿输入敏感信息：",
+            "请勿使用本软件翻译任何机密、敏感或个人隐私内容（如商业机密、内部未公开文件、账号密码、身份及财务信息等）。"
+        )
+        addClause(
+            "2、开发者侧零留存：",
+            "本应用及开发者不会收集、记录或存储您输入的任何内容（注：对话气泡仅在当前会话内存中临时展示，退出即清空；仅您的 API 密钥、快捷笔记本及偏好设置保存在本地设备沙盒中）。"
+        )
+        addClause(
+            "3、第三方云端处理说明：",
+            "为实现翻译功能，您输入的文本、语音音频及图片必须经由网络发送至第三方 AI 服务商（Groq / Google）的云端接口进行处理（开启语音播报时，译文还将发送至云端 TTS 节点进行语音合成）。请注意，在免费接口配额下，部分服务商（如 Google Gemini 免费版）可能会依据其条款将请求内容用于产品改进或模型训练。"
+        )
+
+        val clause4Body = "使用本软件即表示您知悉并同意上述数据传输方式。关于数据的具体处理规则，请参阅《Groq 隐私政策》与《Google Gemini API 附加服务条款》。"
+        val clause4Span = android.text.SpannableString(clause4Body)
+
+        fun attachPolicyLink(label: String, url: String) {
+            val start = clause4Body.indexOf(label)
+            if (start < 0) return
+            val end = start + label.length
+            clause4Span.setSpan(object : android.text.style.ClickableSpan() {
+                override fun onClick(widget: View) {
+                    try {
+                        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
+                        startActivity(intent)
+                    } catch (e: Exception) {
+                        Toast.makeText(context, "无法打开浏览器", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                override fun updateDrawState(ds: android.text.TextPaint) {
+                    ds.color = Color.parseColor("#00BCFF")
+                    ds.isUnderlineText = true
+                }
+            }, start, end, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        attachPolicyLink("《Groq 隐私政策》", "https://groq.com/privacy-policy/")
+        attachPolicyLink("《Google Gemini API 附加服务条款》", "https://ai.google.dev/gemini-api/terms")
+        addClause("4、相关条款：", clause4Span, clickable = true)
+
+        val keyTipCard = TextView(context).apply {
+            val tipHead = "🔑 首次使用提示（自备密钥模式）\n"
+            val tipBody = "本软件不内置公共额度。点击同意并授予权限后，若尚未配置密钥，系统将引导您前往设置填写 Groq / Gemini API Key（设置内提供官网直达入口）。"
+            val sb = android.text.SpannableStringBuilder(tipHead + tipBody)
+            sb.setSpan(
+                android.text.style.ForegroundColorSpan(Color.parseColor("#00BCFF")),
+                0, tipHead.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            sb.setSpan(
+                android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
+                0, tipHead.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            text = sb
+            setTextColor(Color.parseColor("#CCCCCC"))
+            textSize = 13f
+            setLineSpacing(6f, 1.2f)
+            setPadding((12 * density).toInt(), (10 * density).toInt(), (12 * density).toInt(), (10 * density).toInt())
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (2 * density).toInt()
+                bottomMargin = (10 * density).toInt()
+            }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#12202B"))
+                setStroke(2, Color.parseColor("#00BCFF"))
+                cornerRadius = 20f
+            }
+        }
+        bodyContainer.addView(keyTipCard)
+
+        val maxScrollHeight = (resources.displayMetrics.heightPixels * 0.52f).toInt()
+        val bodyScroll = ScrollView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, maxScrollHeight)
+            addView(bodyContainer)
+        }
+        layout.addView(bodyScroll)
+
+        val btnOpenManual = TextView(context).apply {
+            text = "📖 查看完整使用指南与免责声明  ›"
+            setTextColor(Color.parseColor("#00BCFF"))
+            textSize = 14f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, (10 * density).toInt(), 0, (12 * density).toInt())
+            setOnClickListener {
+                triggerVibration(25)
+                showInstructionManualDialog(fromPrivacyConsent = true)
+            }
+        }
+        layout.addView(btnOpenManual)
+
+        val actionRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+
+        val btnDecline = TextView(context).apply {
+            text = "暂不同意并退出"
+            textSize = 14f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.parseColor("#CCCCCC"))
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, (12 * density).toInt(), 0, (12 * density).toInt())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = (10 * density).toInt()
+            }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#252526"))
+                setStroke(2, Color.parseColor("#555555"))
+                cornerRadius = 25f
+            }
+            setOnClickListener {
+                triggerVibration(20)
+                privacyConsentDialog?.dismiss()
+                privacyConsentDialog = null
+                finish()
+            }
+        }
+
+        val btnAgree = TextView(context).apply {
+            text = "我知道了，同意并继续"
+            textSize = 14f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.parseColor("#1A1A1B"))
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, (12 * density).toInt(), 0, (12 * density).toInt())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.25f)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#00E676"))
+                cornerRadius = 25f
+            }
+            setOnClickListener {
+                triggerVibration(40)
+                sharedPrefs.edit()
+                    .putString("privacy_agreed_app_version", getCurrentVersionName())
+                    .apply()
+                privacyConsentDialog?.dismiss()
+                privacyConsentDialog = null
+                startServicesAfterPrivacyConsent(isJustConsented = true)
+            }
+        }
+
+        actionRow.addView(btnDecline)
+        actionRow.addView(btnAgree)
+        layout.addView(actionRow)
+
+        privacyConsentDialog = AlertDialog.Builder(this)
+            .setView(layout)
+            .setCancelable(false)
+            .create().apply {
+                setCanceledOnTouchOutside(false)
+                window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+                show()
+                val dialogWidth = (resources.displayMetrics.widthPixels * 0.92).toInt()
+                window?.setLayout(dialogWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
     }
 
     private fun createCyberTitle(titleText: String): TextView {
@@ -3314,6 +4274,7 @@ class MainActivity : AppCompatActivity() {
                             onStart = {
                                 setIslandState("🔊   正在播报   ⏹️ ", "#00FF00", isTop = false)
                                 updateLiveTranslateMuteState() // 🌟 外放喇叭发声，持续静音同传
+                                isIslandStopButtonActive = true
                                 tvDynamicIsland.isClickable = true
                                 tvDynamicIsland.setOnClickListener {
                                     triggerVibration(50)
@@ -3439,14 +4400,24 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun resetIsland() {
-        setIslandState("🌤️ 随处心安，沟通无界", "#00FF00", animatePop = false, isTop = false)
-        tvDynamicIsland.setOnClickListener(null)
-        tvDynamicIsland.isClickable = false
+        isIslandStopButtonActive = false
+        if (aiEngine.groqApiKey.isBlank() && aiEngine.geminiApiKey.isBlank()) {
+            setIslandState("🔑 未配密钥，点我前往设置", "#FFA500", animatePop = false, isTop = false)
+            tvDynamicIsland.isClickable = true
+            tvDynamicIsland.setOnClickListener {
+                triggerVibration(30)
+                showSettingsPanel(focusOnKeys = true)
+            }
+        } else {
+            setIslandState("🌤️ 随处心安，沟通无界", "#00FF00", animatePop = false, isTop = false)
+            tvDynamicIsland.setOnClickListener(null)
+            tvDynamicIsland.isClickable = false
+        }
     }
     // 👇 🌟 新增：智能降级展示方法。专门保护 TTS 停止按钮不被低优消息刷掉！
     private fun showTransientIslandMessage(text: String, colorStr: String, isTop: Boolean? = null) {
-        // 如果 TTS 引擎正在发声，或者灵动岛已经被挂载了“停止按钮”（isClickable 为 true）
-        if (edgeTts.isSpeaking || tvDynamicIsland.isClickable) {
+        // 如果 TTS 引擎正在发声，或者灵动岛已经被挂载了“停止按钮”（isIslandStopButtonActive 为 true）
+        if (edgeTts.isSpeaking || isIslandStopButtonActive) {
             // 降级为原生 Toast 提示，绝对不触碰灵动岛
             Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
         } else {
@@ -3478,8 +4449,14 @@ class MainActivity : AppCompatActivity() {
                     if (!checkAudioPermission()) {
                         isValidPress = false
                         triggerVibration(100)
-                        requestAudioPermission()
-                        Toast.makeText(this@MainActivity, "⚠️ 必须允许麦克风权限才能录音！", Toast.LENGTH_SHORT).show()
+                        requestAudioPermission(fromUserAction = true)
+                        return@setOnTouchListener true
+                    }
+                    if (aiEngine.groqApiKey.isBlank()) {
+                        isValidPress = false
+                        triggerVibration(40)
+                        val keyHint = if (isTop) "🔑 Please set Groq API Key in ⚙️" else "🔑 请先在 ⚙️ 设置填写 Groq API Key"
+                        showTransientIslandMessage(keyHint, "#FFA500", isTop = isTop)
                         return@setOnTouchListener true
                     }
                     isValidPress = true
@@ -3607,7 +4584,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkAudioPermission(): Boolean = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-    private fun requestAudioPermission() { ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 100) }
+    private fun requestAudioPermission(fromPrivacyOnboarding: Boolean = false, fromUserAction: Boolean = false) {
+        if (fromPrivacyOnboarding) {
+            pendingOnboardingAfterAudioPermission = true
+        }
+        isUserInitiatedAudioRequest = fromUserAction
+        audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+    }
 
     override fun onStop() {
         super.onStop()
@@ -3656,6 +4639,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        privacyConsentDialog?.dismiss()
+        privacyConsentDialog = null
+        micPermissionGuideDialog?.dismiss()
+        micPermissionGuideDialog = null
+        if (::tvInitialEmptyTip.isInitialized) tvInitialEmptyTip.animate().cancel()
         micGlowAnimator?.cancel()
         micGlowAnimator = null
         edgeTts.stop()
@@ -4893,7 +5881,10 @@ class MainActivity : AppCompatActivity() {
     // 🌟 核心重构：彻底废弃谷歌网盘明文通道，全量走 GitHub CDN，并接入 AES 防白嫖与跳过更新机制
     // 🌟 核心重构：双通道航天级容灾机制 (GitHub CDN 主力 + Hugging Face 兜底)
     // =================================================================================
-    private fun fetchTtsNodesSilently(onResult: ((Int, String) -> Unit)? = null) {
+    private fun fetchTtsNodesSilently(
+        suppressUpdateDialog: Boolean = false,
+        onResult: ((Int, String) -> Unit)? = null
+    ) {
         val gitClient = okhttp3.OkHttpClient.Builder().connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS).build()
         val urlGit = "https://cdn.jsdelivr.net/gh/nemo2014kk/Kane-firstAPP-Config@main/tts_nodes3.json"
         // 🌟 新增：Hugging Face 官方 Raw 数据兜底直链
@@ -4910,8 +5901,8 @@ class MainActivity : AppCompatActivity() {
                 val notice = jsonObj.optString("notice", "")
                 val encryptedUrl = jsonObj.optString("download_url", "") // 👈 将字段名改成 download_url
 
-                if (remoteVersion.isNotEmpty() && encryptedUrl.isNotEmpty()) {
-                    val currentVersion = packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0"
+                if (!suppressUpdateDialog && remoteVersion.isNotEmpty() && encryptedUrl.isNotEmpty()) {
+                    val currentVersion = getCurrentVersionName()
                     val skippedVersion = sharedPrefs.getString("skipped_update_version", "") // 读取被跳过的版本
 
                     // 🌟 核心逻辑：如果是新版本，且【不是用户明确要求跳过的那个版本】，才弹窗！
@@ -5396,6 +6387,7 @@ class MainActivity : AppCompatActivity() {
                         onStart = {
                             setIslandState("🔊   修正播报中   ⏹️ ", "#00FF00", isTop = false)
                             updateLiveTranslateMuteState()
+                            isIslandStopButtonActive = true
                             tvDynamicIsland.isClickable = true
                             tvDynamicIsland.setOnClickListener {
                                 triggerVibration(50)
@@ -6187,15 +7179,22 @@ class MainActivity : AppCompatActivity() {
         val density = context.resources.displayMetrics.density
         var editNoteDialog: AlertDialog? = null
         var useOpponentLang = false // 默认使用我方语种录音，点击右上角胶囊可秒切对方语种
+        var noteFontSize = sharedPrefs.getFloat("editor_font_size", 16f).coerceIn(12f, 36f)
 
         val layout = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding((18 * density).toInt(), (16 * density).toInt(), (18 * density).toInt(), (16 * density).toInt())
+            setPadding((18 * density).toInt(), (6 * density).toInt(), (18 * density).toInt(), (6 * density).toInt())
+            if (oldContent.isNotEmpty()) {
+                isFocusableInTouchMode = true
+            }
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#1A1A1B"))
                 cornerRadius = 40f
                 setStroke(4, Color.parseColor("#333333"))
             }
+        }
+        if (oldContent.isNotEmpty()) {
+            layout.requestFocus()
         }
 
         // 🌟 顶部标题行：左侧大标题 + 右侧可点击语音语种切换胶囊
@@ -6271,38 +7270,43 @@ class MainActivity : AppCompatActivity() {
             clipToPadding = false
         }
 
+        val screenHeight = resources.displayMetrics.heightPixels
+        val noteMinHeight = (150 * density).toInt()
+        val noteMaxHeight = (screenHeight * 0.56f).toInt().coerceAtLeast((240 * density).toInt())
+        val noteDefaultHeight = (screenHeight * 0.30f).toInt().coerceIn((180 * density).toInt(), (300 * density).toInt())
+        val savedNoteHeightDp = sharedPrefs.getFloat("editor_box_height_dp", -1f)
+        var noteBoxHeight = if (savedNoteHeightDp > 0f) {
+            (savedNoteHeightDp * density).toInt().coerceIn(noteMinHeight, noteMaxHeight)
+        } else {
+            noteDefaultHeight
+        }
+
         val etNewContent = EditText(context).apply {
             setText(oldContent)
             hint = "输入或按住右侧 🎙️ 语音录入笔记内容..."
             setHintTextColor(Color.parseColor("#555555"))
             setTextColor(Color.WHITE)
-            textSize = 15f
+            textSize = noteFontSize
             setPadding(28, 24, 28, 24)
             gravity = android.view.Gravity.TOP or android.view.Gravity.START
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            minLines = 5
-            maxLines = 10
-            isVerticalScrollBarEnabled = true
-            scrollBarStyle = View.SCROLLBARS_INSIDE_INSET
+            maxLines = Int.MAX_VALUE
+            isVerticalScrollBarEnabled = false
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#0F0F0F"))
                 setStroke(2, Color.parseColor("#00E676"))
                 cornerRadius = 15f
             }
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = (6 * density).toInt()
-            }
+            setSelection(0)
+            post { scrollTo(0, 0) }
         }
 
-        // 框内文字较长时允许独立上下滚动，不被外层弹窗抢走手势
-        etNewContent.setOnTouchListener { v, event ->
-            if (etNewContent.hasFocus() && (etNewContent.canScrollVertically(1) || etNewContent.canScrollVertically(-1))) {
-                v.parent.requestDisallowInterceptTouchEvent(true)
-                if (event.action == MotionEvent.ACTION_UP || event.action == MotionEvent.ACTION_CANCEL) {
-                    v.parent.requestDisallowInterceptTouchEvent(false)
-                }
-            }
-            false
+        var btnNoteTopRef: TextView? = null
+        var btnNoteBottomRef: TextView? = null
+        val noteEditorCtrl = attachSmartReadingEditor(etNewContent, "#00E676", density) { canScroll ->
+            val jumpColor = Color.parseColor(if (canScroll) "#00E676" else "#444444")
+            btnNoteTopRef?.setTextColor(jumpColor)
+            btnNoteBottomRef?.setTextColor(jumpColor)
         }
 
         val btnContainer = LinearLayout(context).apply {
@@ -6408,12 +7412,102 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
+        noteEditorCtrl.container.layoutParams = (noteEditorCtrl.container.layoutParams as LinearLayout.LayoutParams).apply {
+            height = noteBoxHeight
+        }
+        etNewContent.layoutParams = (etNewContent.layoutParams as FrameLayout.LayoutParams).apply {
+            height = FrameLayout.LayoutParams.MATCH_PARENT
+        }
+        btnContainer.layoutParams = (btnContainer.layoutParams as LinearLayout.LayoutParams).apply {
+            height = noteBoxHeight
+        }
+
         btnContainer.addView(btnClearField)
         btnContainer.addView(spacer)
         btnContainer.addView(micBtn)
-        contentRow.addView(etNewContent)
+        contentRow.addView(noteEditorCtrl.container)
         contentRow.addView(btnContainer)
         layout.addView(contentRow)
+
+        val noteFontBar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (6 * density).toInt()
+            }
+        }
+        val btnNoteTop = TextView(context).apply {
+            text = "⬆️ 顶"
+            setTextColor(Color.parseColor("#444444"))
+            textSize = 13f
+            maxLines = 1
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            gravity = android.view.Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setPadding(0, 10, 0, 6)
+            setOnClickListener {
+                triggerVibration(20)
+                noteEditorCtrl.scrollToTop()
+            }
+        }
+        val btnNoteFontMinus = TextView(context).apply {
+            text = "A-"
+            setTextColor(Color.parseColor("#888888"))
+            textSize = 14f
+            maxLines = 1
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            gravity = android.view.Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setPadding(0, 10, 0, 6)
+            setOnClickListener {
+                triggerVibration(20)
+                if (noteFontSize > 12f) {
+                    noteFontSize = (noteFontSize - 2f).coerceAtLeast(12f)
+                    etNewContent.textSize = noteFontSize
+                    sharedPrefs.edit().putFloat("editor_font_size", noteFontSize).apply()
+                }
+            }
+        }
+        val btnNoteFontPlus = TextView(context).apply {
+            text = "A+"
+            setTextColor(Color.parseColor("#888888"))
+            textSize = 14f
+            maxLines = 1
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            gravity = android.view.Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setPadding(0, 10, 0, 6)
+            setOnClickListener {
+                triggerVibration(20)
+                if (noteFontSize < 36f) {
+                    noteFontSize = (noteFontSize + 2f).coerceAtMost(36f)
+                    etNewContent.textSize = noteFontSize
+                    sharedPrefs.edit().putFloat("editor_font_size", noteFontSize).apply()
+                }
+            }
+        }
+        val btnNoteBottom = TextView(context).apply {
+            text = "⬇️ 底"
+            setTextColor(Color.parseColor("#444444"))
+            textSize = 13f
+            maxLines = 1
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            gravity = android.view.Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setPadding(0, 10, 0, 6)
+            setOnClickListener {
+                triggerVibration(20)
+                noteEditorCtrl.scrollToBottom()
+            }
+        }
+        btnNoteTopRef = btnNoteTop
+        btnNoteBottomRef = btnNoteBottom
+
+        noteFontBar.addView(btnNoteTop)
+        noteFontBar.addView(btnNoteFontMinus)
+        noteFontBar.addView(btnNoteFontPlus)
+        noteFontBar.addView(btnNoteBottom)
+        layout.addView(noteFontBar)
 
         // 🌟 赛博黑统一风格底部操作栏
         val actionRow = LinearLayout(context).apply {
@@ -6538,6 +7632,49 @@ class MainActivity : AppCompatActivity() {
         actionRow.addView(btnCancel)
         actionRow.addView(btnSaveNote)
         layout.addView(actionRow)
+
+        fun applyNoteBoxHeight(newHeight: Int) {
+            noteBoxHeight = newHeight
+            noteEditorCtrl.container.layoutParams = (noteEditorCtrl.container.layoutParams as LinearLayout.LayoutParams).apply { height = newHeight }
+            btnContainer.layoutParams = (btnContainer.layoutParams as LinearLayout.LayoutParams).apply { height = newHeight }
+        }
+
+        fun saveOrResetNoteBoxHeight(finalHeight: Int, isReset: Boolean) {
+            if (isReset) {
+                sharedPrefs.edit().remove("editor_box_height_dp").apply()
+            } else {
+                sharedPrefs.edit().putFloat("editor_box_height_dp", finalHeight / density).apply()
+            }
+        }
+
+        val noteTopDragHandle = createDragResizeHandle(
+            isTopHandle = true,
+            density = density,
+            accentColorHex = { "#00E676" },
+            getCurrentHeight = { noteBoxHeight },
+            getMinHeight = { noteMinHeight },
+            getMaxHeight = { noteMaxHeight },
+            getDefaultHeight = { noteDefaultHeight },
+            onDragStart = {},
+            onHeightChanged = { newH -> applyNoteBoxHeight(newH) },
+            onDragEnd = { finalH, isReset -> saveOrResetNoteBoxHeight(finalH, isReset) }
+        )
+
+        val noteBottomDragHandle = createDragResizeHandle(
+            isTopHandle = false,
+            density = density,
+            accentColorHex = { "#00E676" },
+            getCurrentHeight = { noteBoxHeight },
+            getMinHeight = { noteMinHeight },
+            getMaxHeight = { noteMaxHeight },
+            getDefaultHeight = { noteDefaultHeight },
+            onDragStart = {},
+            onHeightChanged = { newH -> applyNoteBoxHeight(newH) },
+            onDragEnd = { finalH, isReset -> saveOrResetNoteBoxHeight(finalH, isReset) }
+        )
+
+        layout.addView(noteTopDragHandle, 0)
+        layout.addView(noteBottomDragHandle)
 
         val scrollWrapper = ScrollView(context).apply {
             addView(layout)
